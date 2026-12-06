@@ -101,7 +101,7 @@ class SmallAiBrainEngine(private val context: Context) {
                                 for (candidatePdfPage in searchFrom..searchTo) {
                                     stripper.startPage = candidatePdfPage
                                     stripper.endPage = candidatePdfPage
-                                    val topText = runCatching { stripper.getText(doc) }.getOrDefault().take(600)
+                                    val topText = runCatching { stripper.getText(doc) }.getOrDefault("").take(600)
                                     val matchHits = keywords.count { topText.contains(it, ignoreCase = true) }
                                     if (matchHits >= ((keywords.size + 1) / 2)) {
                                         offsets.add(candidatePdfPage - printedPage)
@@ -171,7 +171,7 @@ class SmallAiBrainEngine(private val context: Context) {
                         if (page1 !in 1..maxP || keywords.isEmpty()) return 0f
                         stripper.startPage = page1
                         stripper.endPage = page1
-                        val topText = runCatching { stripper.getText(doc) }.getOrDefault().take(900)
+                        val topText = runCatching { stripper.getText(doc) }.getOrDefault("").take(900)
                         if (topText.isBlank()) return -1f // Scanned / image page
                         val hits = keywords.count { topText.contains(it, ignoreCase = true) }
                         return hits.toFloat() / keywords.size.toFloat()
