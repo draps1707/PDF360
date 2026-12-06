@@ -14,6 +14,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.pdf360.app.data.BookIndexStore
 import com.pdf360.app.engine.FilenameFormatter
+import com.pdf360.app.engine.StreamingSplitterEngine
 import com.pdf360.app.engine.StreamingViewerEngine
 import com.pdf360.app.engine.TextAndSearchEngine
 import com.pdf360.app.engine.UnlockResult
@@ -23,7 +24,6 @@ import com.pdf360.app.ui.screens.ExportQueueScreen
 import com.pdf360.app.ui.screens.LibraryScreen
 import com.pdf360.app.ui.screens.MultiBookMergeScreen
 import com.pdf360.app.ui.screens.PageOrganizerScreen
-import com.pdf360.app.engine.StreamingSplitterEngine
 import com.pdf360.app.ui.screens.ReaderEditorScreen
 import com.pdf360.app.ui.screens.SplitterScreen
 import kotlinx.coroutines.launch
@@ -52,10 +52,7 @@ fun Pdf360App(
     var books by remember { mutableStateOf(store.loadBooks()) }
     var currentScreen by remember { mutableStateOf<Pdf360Screen>(Pdf360Screen.Library) }
 
-    // Phase 2: Multi-Tab Open Books (switch between multiple textbooks instantly!)
     val openTabs = remember { mutableStateListOf<BookItem>() }
-
-    // Phase 2: Password-Protected PDF unlock state
     var lockedUri by remember { mutableStateOf<Uri?>(null) }
     var lockedError by remember { mutableStateOf<String?>(null) }
 
@@ -107,7 +104,6 @@ fun Pdf360App(
             }
             val (name, size) = queryFileMeta(context, uri)
 
-            // Try opening directly with 64-bit PdfRenderer first (instant for 4-10 GB files!)
             val viewer = StreamingViewerEngine(context)
             val directPages = runCatching { viewer.open(uri) }.getOrElse { -1 }
             viewer.close()
@@ -115,7 +111,6 @@ fun Pdf360App(
             if (directPages > 0) {
                 finishOpeningBook(uri, name, size, openSplitterDirectly)
             } else {
-                // Likely password-protected: check cleanly
                 when (textSearchEngine.checkOrUnlock(uri, null)) {
                     is UnlockResult.NeedsPassword -> {
                         lockedUri = uri
@@ -143,11 +138,13 @@ fun Pdf360App(
                 onPickPdf = { uri -> importAndOpenBook(uri, openSplitterDirectly = false) },
                 onOpenReader = { book -> addOrSelectTab(book) },
                 onOpenSplitter = { book -> currentScreen = Pdf360Screen.Splitter(book) },
-                onOpenOrganizer = { currentPage -> currentScreen = Pdf360Screen.Organizer(screen.book, currentPage) },
                 onOpenMultiBookMerge = { currentScreen = Pdf360Screen.MultiBookMerge },
                 onPickPhotosToPdf = { uris ->
                     scope.launch {
-                        val exported = StreamingSplitterEngine(context).createPdfFromImages(uris, "Photo_Notes_${System.currentTimeMillis() / 1000}")
+                        val exported = StreamingSplitterEngine(context).createPdfFromImages(
+                            uris,
+                            "Photo_Notes_${System.currentTimeMillis() / 1000}"
+                        )
                         store.recordExport(exported)
                         currentScreen = Pdf360Screen.Exports
                     }
@@ -180,6 +177,9 @@ fun Pdf360App(
                     books = store.loadBooks()
                     val fresh = books.find { it.id == screen.book.id } ?: screen.book
                     currentScreen = Pdf360Screen.Splitter(fresh)
+                },
+                onOpenOrganizer = { currentPage ->
+                    currentScreen = Pdf360Screen.Organizer(screen.book, currentPage)
                 },
                 onOpenExports = { currentScreen = Pdf360Screen.Exports }
             )
@@ -230,7 +230,6 @@ fun Pdf360App(
         }
     }
 
-    // Phase 2: Password-Protected PDF Unlock Dialog
     lockedUri?.let { uri ->
         var password by remember { mutableStateOf("") }
         var isUnlocking by remember { mutableStateOf(false) }
