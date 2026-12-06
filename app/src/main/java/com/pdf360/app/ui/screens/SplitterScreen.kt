@@ -5,9 +5,11 @@ import android.net.Uri
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -51,11 +53,28 @@ fun SplitterScreen(
     val splitterEngine = remember { StreamingSplitterEngine(context) }
     val previewViewer = remember(book.uriString) { StreamingViewerEngine(context) }
 
+    // Phase 4: All 5 Split Modes
+    var activeSplitMode by remember { mutableStateOf(SplitMode.BOOKMARKS) }
+
+    // Mode 1 (Bookmarks) state
     var allChapters by remember { mutableStateOf<List<ChapterNode>>(emptyList()) }
     var isScanning by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
     var selectedDepth by remember { mutableStateOf(SplitDepthLevel.CHAPTERS) }
     val selectedIds = remember { mutableStateMapOf<String, Boolean>() }
+
+    // Mode 2 (Custom Ranges) state
+    var customRangesText by remember { mutableStateOf("1-25, 26-50") }
+
+    // Mode 3 (Every X Pages) state
+    var everyXPagesText by remember { mutableStateOf("50") }
+
+    // Mode 4 (Split by Max MB for WhatsApp / Email) state
+    var maxMbTarget by remember { mutableIntStateOf(25) }
+
+    // Mode 5 (Visual Tap-Scissors) state
+    var scissorsStartPage by remember { mutableIntStateOf(1) }
+    val cutAfterPages = remember { mutableStateListOf<Int>() }
 
     // Naming configuration (Exact format: Chapter Name - Book Name - Page Range.pdf)
     var shortBookName by remember { mutableStateOf(book.shortBookName) }
@@ -63,8 +82,6 @@ fun SplitterScreen(
     var printedOffset by remember { mutableIntStateOf(book.printedPageOffset) }
     var includeOrderPrefix by remember { mutableStateOf(false) }
     var showNamingSheet by remember { mutableStateOf(false) }
-
-    // 1-Second Start & End Page Peek modal
     var peekChapter by remember { mutableStateOf<ChapterNode?>(null) }
 
     val namingConfig = SplitNamingConfig(
@@ -95,8 +112,7 @@ fun SplitterScreen(
     }
 
     val filteredChapters = remember(allChapters, selectedDepth, searchQuery) {
-        val byDepth = allChapters.filter { it.depth == selectedDepth.depthIndex }
-            .ifEmpty { allChapters }
+        val byDepth = allChapters.filter { it.depth == selectedDepth.depthIndex }.ifEmpty { allChapters }
         if (searchQuery.isBlank()) byDepth
         else byDepth.filter { it.title.contains(searchQuery, ignoreCase = true) }
     }
@@ -105,7 +121,40 @@ fun SplitterScreen(
         derivedStateOf { allChapters.filter { selectedIds[it.id] == true } }
     }
 
-    val previewSampleChapter = checkedChapters.firstOrNull() ?: filteredChapters.firstOrNull()
+    val customRangeNodes = remember(customRangesText, book.pageCount) {
+        StreamingSplitterEngine.parsePageRanges(customRangesText, book.pageCount)
+            .mapIndexed { idx, (s, e) ->
+                ChapterNode(title = "Section ${idx + 1}", startPage = s, endPage = e, depth = 1, orderIndex = idx + 1)
+            }
+    }
+
+    val everyXNodes = remember(everyXPagesText, book.pageCount) {
+        val step = (everyXPagesText.toIntOrNull() ?: 50).coerceAtLeast(1)
+        StreamingSplitterEngine.buildEveryXNodes(step, book.pageCount)
+    }
+
+    val maxMbNodes = remember(maxMbTarget, book.fileSizeBytes, book.pageCount) {
+        StreamingSplitterEngine.buildMaxMbNodes(maxMbTarget, book.fileSizeBytes, book.pageCount)
+    }
+
+    val visualScissorsNodes by remember(book.pageCount) {
+        derivedStateOf {
+            val sortedCuts = cutAfterPages.distinct().filter { it in 1 until book.pageCount }.sorted()
+            if (sortedCuts.isEmpty()) emptyList()
+            else {
+                val out = mutableListOf<ChapterNode>()
+                var start = 1
+                sortedCuts.forEachIndexed { i, cutAt ->
+                    out.add(ChapterNode(title = "Cut ${i + 1}", startPage = start, endPage = cutAt, depth = 1, orderIndex = i + 1))
+                    start = cutAt + 1
+                }
+                if (start <= book.pageCount) {
+                    out.add(ChapterNode(title = "Cut ${out.size + 1}", startPage = start, endPage = book.pageCount, depth = 1, orderIndex = out.size + 1))
+                }
+                out
+            }
+        }
+    }
 
     fun enqueueBackgroundSplit(targets: List<ChapterNode>, mergeSingle: Boolean) {
         if (targets.isEmpty()) return
@@ -135,9 +184,17 @@ fun SplitterScreen(
             .build()
         WorkManager.getInstance(context).enqueue(req)
         scope.launch {
-            val label = if (mergeSingle) "Study Pack" else "${targets.size} chapter(s)"
+            val label = if (mergeSingle) "Study Pack" else "${targets.size} file(s)"
             snackbarHostState.showSnackbar("Splitting $label in background… Check Exports!")
         }
+    }
+
+    val previewSampleChapter = when (activeSplitMode) {
+        SplitMode.BOOKMARKS -> checkedChapters.firstOrNull() ?: filteredChapters.firstOrNull()
+        SplitMode.CUSTOM_RANGES -> customRangeNodes.firstOrNull()
+        SplitMode.EVERY_X_PAGES -> everyXNodes.firstOrNull()
+        SplitMode.MAX_MB -> maxMbNodes.firstOrNull()
+        SplitMode.VISUAL_SCISSORS -> visualScissorsNodes.firstOrNull()
     }
 
     Scaffold(
@@ -149,7 +206,7 @@ fun SplitterScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
-                title = { Text("Chapter Splitter", fontWeight = FontWeight.SemiBold) },
+                title = { Text("Master Splitter", fontWeight = FontWeight.SemiBold) },
                 actions = {
                     IconButton(onClick = { showNamingSheet = true }) {
                         Icon(Icons.Default.Tune, contentDescription = "Naming Options")
@@ -168,32 +225,68 @@ fun SplitterScreen(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    if (checkedChapters.size >= 2) {
-                        OutlinedButton(
-                            onClick = { enqueueBackgroundSplit(checkedChapters, mergeSingle = true) },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Merge Pack")
+                    when (activeSplitMode) {
+                        SplitMode.BOOKMARKS -> {
+                            if (checkedChapters.size >= 2) {
+                                OutlinedButton(
+                                    onClick = { enqueueBackgroundSplit(checkedChapters, mergeSingle = true) },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Merge Pack") }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { enqueueBackgroundSplit(filteredChapters, mergeSingle = false) },
+                                    enabled = filteredChapters.isNotEmpty(),
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Split All (${filteredChapters.size})") }
+                            }
+                            Button(
+                                onClick = { enqueueBackgroundSplit(checkedChapters, mergeSingle = false) },
+                                enabled = checkedChapters.isNotEmpty(),
+                                modifier = Modifier.weight(1.3f)
+                            ) {
+                                Text(
+                                    if (checkedChapters.isEmpty()) "Select Chapters"
+                                    else "Extract ${checkedChapters.size} Chapter${if (checkedChapters.size > 1) "s" else ""}"
+                                )
+                            }
                         }
-                    } else {
-                        OutlinedButton(
-                            onClick = { enqueueBackgroundSplit(filteredChapters, mergeSingle = false) },
-                            enabled = filteredChapters.isNotEmpty(),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Split All (${filteredChapters.size})")
-                        }
-                    }
 
-                    Button(
-                        onClick = { enqueueBackgroundSplit(checkedChapters, mergeSingle = false) },
-                        enabled = checkedChapters.isNotEmpty(),
-                        modifier = Modifier.weight(1.3f)
-                    ) {
-                        Text(
-                            if (checkedChapters.isEmpty()) "Select Chapters"
-                            else "Extract ${checkedChapters.size} Chapter${if (checkedChapters.size > 1) "s" else ""}"
-                        )
+                        SplitMode.CUSTOM_RANGES -> {
+                            Button(
+                                enabled = customRangeNodes.isNotEmpty(),
+                                onClick = { enqueueBackgroundSplit(customRangeNodes, mergeSingle = false) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Split ${customRangeNodes.size} Custom Range(s)") }
+                        }
+
+                        SplitMode.EVERY_X_PAGES -> {
+                            Button(
+                                enabled = everyXNodes.isNotEmpty(),
+                                onClick = { enqueueBackgroundSplit(everyXNodes, mergeSingle = false) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Split Into ${everyXNodes.size} Files") }
+                        }
+
+                        SplitMode.MAX_MB -> {
+                            Button(
+                                enabled = maxMbNodes.isNotEmpty(),
+                                onClick = { enqueueBackgroundSplit(maxMbNodes, mergeSingle = false) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Split Under ${maxMbTarget} MB (${maxMbNodes.size} Files)") }
+                        }
+
+                        SplitMode.VISUAL_SCISSORS -> {
+                            Button(
+                                enabled = visualScissorsNodes.isNotEmpty(),
+                                onClick = { enqueueBackgroundSplit(visualScissorsNodes, mergeSingle = false) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    if (visualScissorsNodes.isEmpty()) "Tap Scissors Between Pages"
+                                    else "Split Into ${visualScissorsNodes.size} Cut Parts"
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -205,37 +298,24 @@ fun SplitterScreen(
                 .padding(padding)
                 .padding(horizontal = 16.dp)
         ) {
-            // Search Chapters bar
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text("Search Chapters") },
-                leadingIcon = { Icon(Icons.Default.Search, null) },
-                singleLine = true,
-                shape = RoundedCornerShape(24.dp),
-                modifier = Modifier.fillMaxWidth()
-            )
-
-            Spacer(Modifier.height(10.dp))
-
-            // Parts / Chapters / Subtopics depth toggle
+            // Phase 4: 5-Mode Selector Strip
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(bottom = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                SplitDepthLevel.entries.forEach { level ->
+                SplitMode.entries.forEach { mode ->
                     FilterChip(
-                        selected = selectedDepth == level,
-                        onClick = { selectedDepth = level },
-                        label = { Text(level.label) },
-                        modifier = Modifier.weight(1f)
+                        selected = activeSplitMode == mode,
+                        onClick = { activeSplitMode = mode },
+                        label = { Text(mode.label) }
                     )
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
-
-            // Live filename preview pill (matches our visual mockup!)
+            // Live filename preview pill
             if (previewSampleChapter != null) {
                 val previewFileName = FilenameFormatter.buildFileName(previewSampleChapter, namingConfig)
                 Surface(
@@ -250,11 +330,7 @@ fun SplitterScreen(
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            Icons.Default.Description,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.secondary
-                        )
+                        Icon(Icons.Default.Description, null, tint = MaterialTheme.colorScheme.secondary)
                         Spacer(Modifier.width(10.dp))
                         Text(
                             text = previewFileName,
@@ -264,46 +340,173 @@ fun SplitterScreen(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
-                        Icon(
-                            Icons.Default.Edit,
-                            contentDescription = "Edit Naming",
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Icon(Icons.Default.Edit, contentDescription = "Edit Naming", modifier = Modifier.size(16.dp))
                     }
                 }
+                Spacer(Modifier.height(10.dp))
             }
 
-            Spacer(Modifier.height(12.dp))
-
-            if (isScanning) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator()
-                        Spacer(Modifier.height(10.dp))
-                        Text("Reading book chapter map...")
+            when (activeSplitMode) {
+                SplitMode.BOOKMARKS -> {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search Chapters") },
+                        leadingIcon = { Icon(Icons.Default.Search, null) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(24.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SplitDepthLevel.entries.forEach { level ->
+                            FilterChip(
+                                selected = selectedDepth == level,
+                                onClick = { selectedDepth = level },
+                                label = { Text(level.label) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    if (isScanning) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                CircularProgressIndicator()
+                                Spacer(Modifier.height(10.dp))
+                                Text("Reading book chapter map...")
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(bottom = 16.dp)
+                        ) {
+                            items(filteredChapters, key = { it.id }) { chapter ->
+                                val checked = selectedIds[chapter.id] == true
+                                ChapterRowCard(
+                                    chapter = chapter,
+                                    checked = checked,
+                                    onToggle = { selectedIds[chapter.id] = !checked },
+                                    onPeek = { peekChapter = chapter }
+                                )
+                            }
+                        }
                     }
                 }
-            } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(bottom = 16.dp)
-                ) {
-                    items(filteredChapters, key = { it.id }) { chapter ->
-                        val checked = selectedIds[chapter.id] == true
-                        ChapterRowCard(
-                            chapter = chapter,
-                            checked = checked,
-                            onToggle = { selectedIds[chapter.id] = !checked },
-                            onPeek = { peekChapter = chapter }
-                        )
+
+                SplitMode.CUSTOM_RANGES -> {
+                    Text("Enter comma-separated page ranges (1 – ${book.pageCount}):", style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = customRangesText,
+                        onValueChange = { customRangesText = it },
+                        label = { Text("Example: 1-15, 42-60, 120-135") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(customRangeNodes, key = { it.id }) { node ->
+                            Card(shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = FilenameFormatter.buildFileName(node, namingConfig),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                SplitMode.EVERY_X_PAGES -> {
+                    Text("Split this ${book.pageCount}-page book into equal chunks:", style = MaterialTheme.typography.bodyMedium)
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = everyXPagesText,
+                        onValueChange = { everyXPagesText = it.filter { c -> c.isDigit() } },
+                        label = { Text("Pages per output PDF") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "Result: ${everyXNodes.size} clean PDF files (e.g. ${everyXNodes.firstOrNull()?.let { "p${it.startPage}-${it.endPage}" } ?: ""}).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                SplitMode.MAX_MB -> {
+                    Text(
+                        "Keep every output file under your size limit (great for WhatsApp / Email):",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(15, 25, 64, 100).forEach { mb ->
+                            FilterChip(
+                                selected = maxMbTarget == mb,
+                                onClick = { maxMbTarget = mb },
+                                label = { Text("$mb MB") }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "Book size: ${formatFileSize(book.fileSizeBytes)} (${book.pageCount} pages)\nEstimated split: ${maxMbNodes.size} files, each safely under ~$maxMbTarget MB.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                SplitMode.VISUAL_SCISSORS -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Tap Scissors to cut after a page:", style = MaterialTheme.typography.labelLarge)
+                        Row {
+                            TextButton(
+                                enabled = scissorsStartPage > 1,
+                                onClick = { scissorsStartPage = (scissorsStartPage - 20).coerceAtLeast(1) }
+                            ) { Text("Prev 20") }
+                            TextButton(
+                                enabled = scissorsStartPage + 20 <= book.pageCount,
+                                onClick = { scissorsStartPage = (scissorsStartPage + 20).coerceAtMost(book.pageCount) }
+                            ) { Text("Next 20") }
+                        }
+                    }
+                    val pageRange = scissorsStartPage..(scissorsStartPage + 19).coerceAtMost(book.pageCount)
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(pageRange.toList(), key = { it }) { page1 ->
+                            val isCut = cutAfterPages.contains(page1)
+                            Card(shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Page $page1", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                    FilterChip(
+                                        selected = isCut,
+                                        onClick = {
+                                            if (isCut) cutAfterPages.remove(page1) else cutAfterPages.add(page1)
+                                        },
+                                        label = { Text(if (isCut) "Cut Here" else "Cut After p.$page1") },
+                                        leadingIcon = { Icon(Icons.Default.ContentCut, null, Modifier.size(16.dp)) }
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    // 1-Second Start & End Page Peek Dialog
     peekChapter?.let { ch ->
         StartEndPeekDialog(
             chapter = ch,
@@ -316,7 +519,6 @@ fun SplitterScreen(
         )
     }
 
-    // Naming & Page Offset Dialog
     if (showNamingSheet) {
         var tempShortName by remember { mutableStateOf(shortBookName) }
         var tempOffset by remember { mutableStateOf(printedOffset.toString()) }
@@ -373,35 +575,16 @@ private fun ChapterRowCard(
 ) {
     Card(
         shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onToggle() }
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)),
+        modifier = Modifier.fillMaxWidth().clickable { onToggle() }
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
             Checkbox(checked = checked, onCheckedChange = { onToggle() })
             Spacer(Modifier.width(6.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = chapter.title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Text(chapter.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(2.dp))
-                Text(
-                    text = "p${chapter.startPage}-${chapter.endPage}  (${chapter.pageSpan} pages)",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Text("p${chapter.startPage}-${chapter.endPage}  (${chapter.pageSpan} pages)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             FilledTonalIconButton(onClick = onPeek) {
                 Icon(Icons.Default.Visibility, contentDescription = "Peek First & Last Page")
@@ -427,45 +610,26 @@ private fun StartEndPeekDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = {
-            Text(chapter.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        },
+        title = { Text(chapter.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
         text = {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
                     Text("Start • p${chapter.startPage}", style = MaterialTheme.typography.labelMedium)
                     Spacer(Modifier.height(6.dp))
                     startBmp?.let {
-                        Image(
-                            bitmap = it.asImageBitmap(),
-                            contentDescription = "First page",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.height(190.dp)
-                        )
+                        Image(bitmap = it.asImageBitmap(), contentDescription = "First page", contentScale = ContentScale.Fit, modifier = Modifier.height(190.dp))
                     } ?: CircularProgressIndicator(Modifier.size(28.dp))
                 }
                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
                     Text("End • p${chapter.endPage}", style = MaterialTheme.typography.labelMedium)
                     Spacer(Modifier.height(6.dp))
                     endBmp?.let {
-                        Image(
-                            bitmap = it.asImageBitmap(),
-                            contentDescription = "Last page",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.height(190.dp)
-                        )
+                        Image(bitmap = it.asImageBitmap(), contentDescription = "Last page", contentScale = ContentScale.Fit, modifier = Modifier.height(190.dp))
                     } ?: CircularProgressIndicator(Modifier.size(28.dp))
                 }
             }
         },
-        confirmButton = {
-            Button(onClick = onJumpToReader) { Text("Open in Reader") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
-        }
+        confirmButton = { Button(onClick = onJumpToReader) { Text("Open in Reader") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } }
     )
 }

@@ -29,8 +29,15 @@ fun LibraryScreen(
     onPickPdf: (Uri) -> Unit,
     onOpenReader: (BookItem) -> Unit,
     onOpenSplitter: (BookItem) -> Unit,
+    onOpenMultiBookMerge: () -> Unit,
+    onPickPhotosToPdf: (List<Uri>) -> Unit,
     onOpenExports: () -> Unit
 ) {
+    val photoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) onPickPhotosToPdf(uris)
+    }
     val pdfPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -101,6 +108,28 @@ fun LibraryScreen(
                         onClick = { onThemeModeChange(mode) },
                         label = { Text(mode.label, style = MaterialTheme.typography.labelMedium) }
                     )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onOpenMultiBookMerge,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.MergeType, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Merge Books")
+                }
+                FilledTonalButton(
+                    onClick = { photoPicker.launch(arrayOf("image/*")) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.PhotoLibrary, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Photos → PDF")
                 }
             }
 

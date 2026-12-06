@@ -20,6 +20,20 @@ enum class ColumnSnapMode(val label: String) {
     RIGHT_COLUMN("Right Col")
 }
 
+enum class SplitMode(val label: String) {
+    BOOKMARKS("Chapters"),
+    CUSTOM_RANGES("Ranges"),
+    EVERY_X_PAGES("Every X"),
+    MAX_MB("Max MB"),
+    VISUAL_SCISSORS("Scissors")
+}
+
+data class MultiBookMergeItem(
+    val id: String = UUID.randomUUID().toString(),
+    val book: BookItem,
+    val pageRangeText: String = "" // blank = all pages, or e.g. "1-40"
+)
+
 enum class SplitDepthLevel(val label: String, val depthIndex: Int) {
     PARTS("Parts", 0),
     CHAPTERS("Chapters", 1),
