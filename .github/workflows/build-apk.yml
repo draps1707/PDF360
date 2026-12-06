@@ -30,6 +30,6 @@ jobs:
       - name: Upload PDF360 Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: PDF360-v4-Release-APK
+          name: PDF360-v5-FINAL-Release-APK
           path: app/build/outputs/apk/release/app-release.apk
           retention-days: 30

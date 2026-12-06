@@ -18,6 +18,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -28,9 +29,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.pdf360.app.data.BookIndexStore
-import com.pdf360.app.engine.FilenameFormatter
-import com.pdf360.app.engine.StreamingSplitterEngine
-import com.pdf360.app.engine.StreamingViewerEngine
+import com.pdf360.app.engine.*
 import com.pdf360.app.model.*
 import com.pdf360.app.worker.BackgroundSplitWorker
 import kotlinx.coroutines.launch
@@ -52,27 +51,23 @@ fun SplitterScreen(
 
     val splitterEngine = remember { StreamingSplitterEngine(context) }
     val previewViewer = remember(book.uriString) { StreamingViewerEngine(context) }
+    val aiBrain = remember { SmallAiBrainEngine(context) }
 
-    // Phase 4: All 5 Split Modes
     var activeSplitMode by remember { mutableStateOf(SplitMode.BOOKMARKS) }
 
-    // Mode 1 (Bookmarks) state
+    // Mode 1 (Bookmarks + Small AI) state
     var allChapters by remember { mutableStateOf<List<ChapterNode>>(emptyList()) }
     var isScanning by remember { mutableStateOf(true) }
+    var isAiBusy by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var selectedDepth by remember { mutableStateOf(SplitDepthLevel.CHAPTERS) }
     val selectedIds = remember { mutableStateMapOf<String, Boolean>() }
+    val verifications = remember { mutableStateMapOf<String, ChapterVerificationResult>() }
 
-    // Mode 2 (Custom Ranges) state
+    // Modes 2–5 state
     var customRangesText by remember { mutableStateOf("1-25, 26-50") }
-
-    // Mode 3 (Every X Pages) state
     var everyXPagesText by remember { mutableStateOf("50") }
-
-    // Mode 4 (Split by Max MB for WhatsApp / Email) state
     var maxMbTarget by remember { mutableIntStateOf(25) }
-
-    // Mode 5 (Visual Tap-Scissors) state
     var scissorsStartPage by remember { mutableIntStateOf(1) }
     val cutAfterPages = remember { mutableStateListOf<Int>() }
 
@@ -111,10 +106,10 @@ fun SplitterScreen(
         onDispose { previewViewer.close() }
     }
 
+    // Phase 5: Meaning-Based / Concept + Typo-Tolerant Search!
     val filteredChapters = remember(allChapters, selectedDepth, searchQuery) {
         val byDepth = allChapters.filter { it.depth == selectedDepth.depthIndex }.ifEmpty { allChapters }
-        if (searchQuery.isBlank()) byDepth
-        else byDepth.filter { it.title.contains(searchQuery, ignoreCase = true) }
+        SmallAiBrainEngine.semanticFilterChapters(byDepth, searchQuery)
     }
 
     val checkedChapters by remember(allChapters) {
@@ -206,7 +201,7 @@ fun SplitterScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
-                title = { Text("Master Splitter", fontWeight = FontWeight.SemiBold) },
+                title = { Text("Master Splitter • AI", fontWeight = FontWeight.SemiBold) },
                 actions = {
                     IconButton(onClick = { showNamingSheet = true }) {
                         Icon(Icons.Default.Tune, contentDescription = "Naming Options")
@@ -298,7 +293,7 @@ fun SplitterScreen(
                 .padding(padding)
                 .padding(horizontal = 16.dp)
         ) {
-            // Phase 4: 5-Mode Selector Strip
+            // 5-Mode Selector Strip
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -343,21 +338,85 @@ fun SplitterScreen(
                         Icon(Icons.Default.Edit, contentDescription = "Edit Naming", modifier = Modifier.size(16.dp))
                     }
                 }
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
             }
 
             when (activeSplitMode) {
                 SplitMode.BOOKMARKS -> {
+                    // Concept-Aware Search bar
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
-                        placeholder = { Text("Search Chapters") },
-                        leadingIcon = { Icon(Icons.Default.Search, null) },
+                        placeholder = { Text("Smart Search (e.g. high blood pressure, heart attack)") },
+                        leadingIcon = { Icon(Icons.Default.AutoAwesome, null) },
                         singleLine = true,
                         shape = RoundedCornerShape(24.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(Modifier.height(8.dp))
+
+                    // Phase 5: Small AI Assistant Bar (100% Offline)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AssistChip(
+                            enabled = !isAiBusy,
+                            onClick = {
+                                isAiBusy = true
+                                scope.launch {
+                                    val res = aiBrain.scanPrintedTableOfContents(Uri.parse(book.uriString), book.pageCount)
+                                    if (res.chapters.isNotEmpty()) {
+                                        allChapters = res.chapters
+                                        printedOffset = res.detectedOffset
+                                        usePrintedPages = res.detectedOffset != 0
+                                        store.saveCachedOutline(book.id, res.chapters)
+                                        store.saveBook(book.copy(printedPageOffset = res.detectedOffset))
+                                    }
+                                    isAiBusy = false
+                                    snackbarHostState.showSnackbar(res.summary)
+                                }
+                            },
+                            label = { Text("AI Scan TOC") },
+                            leadingIcon = { Icon(Icons.Default.DocumentScanner, null, Modifier.size(16.dp)) }
+                        )
+                        AssistChip(
+                            enabled = !isAiBusy && filteredChapters.isNotEmpty(),
+                            onClick = {
+                                isAiBusy = true
+                                scope.launch {
+                                    val targets = checkedChapters.ifEmpty { filteredChapters.take(25) }
+                                    val verified = aiBrain.verifyChaptersBeforeSplit(Uri.parse(book.uriString), targets)
+                                    verified.forEach { (k, v) -> verifications[k] = v }
+                                    val okCount = verified.values.count { it.status == VerificationStatus.VERIFIED }
+                                    val fixCount = verified.values.count { it.status == VerificationStatus.SUGGESTED_FIX }
+                                    isAiBusy = false
+                                    snackbarHostState.showSnackbar("AI Check: $okCount verified, $fixCount quick fix(es) suggested.")
+                                }
+                            },
+                            label = { Text("AI Verify Pages") },
+                            leadingIcon = { Icon(Icons.Default.Verified, null, Modifier.size(16.dp)) }
+                        )
+                        AssistChip(
+                            enabled = !isAiBusy && allChapters.isNotEmpty(),
+                            onClick = {
+                                val cleaned = allChapters.map { it.copy(title = SmallAiBrainEngine.cleanChapterTitle(it.title)) }
+                                allChapters = cleaned
+                                store.saveCachedOutline(book.id, cleaned)
+                                scope.launch { snackbarHostState.showSnackbar("Cleaned ${cleaned.size} chapter filenames!") }
+                            },
+                            label = { Text("AI Clean Names") },
+                            leadingIcon = { Icon(Icons.Default.CleaningServices, null, Modifier.size(16.dp)) }
+                        )
+                    }
+
+                    if (isAiBusy) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp))
+                    }
+
+                    Spacer(Modifier.height(6.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -387,11 +446,26 @@ fun SplitterScreen(
                         ) {
                             items(filteredChapters, key = { it.id }) { chapter ->
                                 val checked = selectedIds[chapter.id] == true
+                                val verify = verifications[chapter.id]
                                 ChapterRowCard(
                                     chapter = chapter,
                                     checked = checked,
+                                    verification = verify,
                                     onToggle = { selectedIds[chapter.id] = !checked },
-                                    onPeek = { peekChapter = chapter }
+                                    onPeek = { peekChapter = chapter },
+                                    onApplyAiFix = { newStart ->
+                                        val updated = allChapters.map {
+                                            if (it.id == chapter.id) it.copy(startPage = newStart, endPage = maxOf(newStart, it.endPage))
+                                            else it
+                                        }
+                                        allChapters = updated
+                                        store.saveCachedOutline(book.id, updated)
+                                        verifications[chapter.id] = ChapterVerificationResult(
+                                            chapter.id,
+                                            VerificationStatus.VERIFIED,
+                                            note = "Fixed to p.$newStart"
+                                        )
+                                    }
                                 )
                             }
                         }
@@ -411,11 +485,7 @@ fun SplitterScreen(
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(customRangeNodes, key = { it.id }) { node ->
                             Card(shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                                Text(
-                                    text = FilenameFormatter.buildFileName(node, namingConfig),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.padding(12.dp)
-                                )
+                                Text(FilenameFormatter.buildFileName(node, namingConfig), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(12.dp))
                             }
                         }
                     }
@@ -440,18 +510,11 @@ fun SplitterScreen(
                 }
 
                 SplitMode.MAX_MB -> {
-                    Text(
-                        "Keep every output file under your size limit (great for WhatsApp / Email):",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+                    Text("Keep every output file under your size limit (great for WhatsApp / Email):", style = MaterialTheme.typography.bodyMedium)
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(15, 25, 64, 100).forEach { mb ->
-                            FilterChip(
-                                selected = maxMbTarget == mb,
-                                onClick = { maxMbTarget = mb },
-                                label = { Text("$mb MB") }
-                            )
+                            FilterChip(selected = maxMbTarget == mb, onClick = { maxMbTarget = mb }, label = { Text("$mb MB") })
                         }
                     }
                     Spacer(Modifier.height(12.dp))
@@ -470,14 +533,8 @@ fun SplitterScreen(
                     ) {
                         Text("Tap Scissors to cut after a page:", style = MaterialTheme.typography.labelLarge)
                         Row {
-                            TextButton(
-                                enabled = scissorsStartPage > 1,
-                                onClick = { scissorsStartPage = (scissorsStartPage - 20).coerceAtLeast(1) }
-                            ) { Text("Prev 20") }
-                            TextButton(
-                                enabled = scissorsStartPage + 20 <= book.pageCount,
-                                onClick = { scissorsStartPage = (scissorsStartPage + 20).coerceAtMost(book.pageCount) }
-                            ) { Text("Next 20") }
+                            TextButton(enabled = scissorsStartPage > 1, onClick = { scissorsStartPage = (scissorsStartPage - 20).coerceAtLeast(1) }) { Text("Prev 20") }
+                            TextButton(enabled = scissorsStartPage + 20 <= book.pageCount, onClick = { scissorsStartPage = (scissorsStartPage + 20).coerceAtMost(book.pageCount) }) { Text("Next 20") }
                         }
                     }
                     val pageRange = scissorsStartPage..(scissorsStartPage + 19).coerceAtMost(book.pageCount)
@@ -485,16 +542,11 @@ fun SplitterScreen(
                         items(pageRange.toList(), key = { it }) { page1 ->
                             val isCut = cutAfterPages.contains(page1)
                             Card(shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
+                                Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Text("Page $page1", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                                     FilterChip(
                                         selected = isCut,
-                                        onClick = {
-                                            if (isCut) cutAfterPages.remove(page1) else cutAfterPages.add(page1)
-                                        },
+                                        onClick = { if (isCut) cutAfterPages.remove(page1) else cutAfterPages.add(page1) },
                                         label = { Text(if (isCut) "Cut Here" else "Cut After p.$page1") },
                                         leadingIcon = { Icon(Icons.Default.ContentCut, null, Modifier.size(16.dp)) }
                                     )
@@ -570,24 +622,55 @@ fun SplitterScreen(
 private fun ChapterRowCard(
     chapter: ChapterNode,
     checked: Boolean,
+    verification: ChapterVerificationResult?,
     onToggle: () -> Unit,
-    onPeek: () -> Unit
+    onPeek: () -> Unit,
+    onApplyAiFix: (Int) -> Unit
 ) {
     Card(
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)),
         modifier = Modifier.fillMaxWidth().clickable { onToggle() }
     ) {
-        Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(checked = checked, onCheckedChange = { onToggle() })
-            Spacer(Modifier.width(6.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Text(chapter.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Spacer(Modifier.height(2.dp))
-                Text("p${chapter.startPage}-${chapter.endPage}  (${chapter.pageSpan} pages)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = checked, onCheckedChange = { onToggle() })
+                Spacer(Modifier.width(6.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(chapter.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(2.dp))
+                    Text("p${chapter.startPage}-${chapter.endPage}  (${chapter.pageSpan} pages)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                FilledTonalIconButton(onClick = onPeek) {
+                    Icon(Icons.Default.Visibility, contentDescription = "Peek First & Last Page")
+                }
             }
-            FilledTonalIconButton(onClick = onPeek) {
-                Icon(Icons.Default.Visibility, contentDescription = "Peek First & Last Page")
+
+            if (verification != null && verification.status != VerificationStatus.UNCHECKED) {
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth().padding(start = 12.dp)
+                ) {
+                    val badgeColor = when (verification.status) {
+                        VerificationStatus.VERIFIED -> Color(0xFF4CAF50)
+                        VerificationStatus.SUGGESTED_FIX -> Color(0xFFFFB300)
+                        VerificationStatus.WARNING -> Color(0xFFFF7043)
+                        VerificationStatus.UNCHECKED -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Text(
+                        text = verification.note,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = badgeColor,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (verification.status == VerificationStatus.SUGGESTED_FIX && verification.suggestedStartPage != null) {
+                        TextButton(onClick = { onApplyAiFix(verification.suggestedStartPage) }) {
+                            Text("1-Tap Fix → p.${verification.suggestedStartPage}")
+                        }
+                    }
+                }
             }
         }
     }
