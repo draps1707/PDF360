@@ -6,7 +6,7 @@ import com.pdf360.app.model.SplitNamingConfig
 object FilenameFormatter {
 
     private val ILLEGAL_CHARS = Regex("[\\\\/:*?\"<>|\r\n\t]+")
-    private val MULTI_SPACE = Regex("\s{2,}")
+    private val MULTI_SPACE = Regex("\\s{2,}")
 
     /**
      * Produces the exact requested format:
