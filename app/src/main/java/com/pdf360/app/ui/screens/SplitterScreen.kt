@@ -101,8 +101,8 @@ fun SplitterScreen(
         else byDepth.filter { it.title.contains(searchQuery, ignoreCase = true) }
     }
 
-    val checkedChapters = remember(allChapters, selectedIds.toMap()) {
-        allChapters.filter { selectedIds[it.id] == true }
+    val checkedChapters by remember(allChapters) {
+        derivedStateOf { allChapters.filter { selectedIds[it.id] == true } }
     }
 
     val previewSampleChapter = checkedChapters.firstOrNull() ?: filteredChapters.firstOrNull()
