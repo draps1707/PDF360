@@ -12,17 +12,32 @@ android {
         applicationId = "com.pdf360.app"
         minSdk = 26
         targetSdk = 35
+        // Increment versionCode by +1 for every future update so Android installs on top cleanly
         versionCode = 1
-        versionName = "1.0.0-phase1"
+        versionName = "1.0.0"
 
         vectorDrawables {
             useSupportLibrary = true
         }
     }
 
+    // Permanent signing key so every GitHub Actions build updates on top of your existing app
+    signingConfigs {
+        create("pdf360") {
+            storeFile = file("pdf360-signing.jks")
+            storePassword = "pdf360_update_key"
+            keyAlias = "pdf360"
+            keyPassword = "pdf360_update_key"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("pdf360")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("pdf360")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
