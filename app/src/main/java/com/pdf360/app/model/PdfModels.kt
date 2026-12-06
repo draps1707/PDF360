@@ -29,8 +29,18 @@ enum class SplitDepthLevel(val label: String, val depthIndex: Int) {
 enum class EditorTool(val label: String) {
     NONE("Read"),
     HIGHLIGHT("Highlight"),
+    UNDERLINE("Underline"),
     INK("Draw"),
-    NOTE("Sticky Note")
+    NOTE("Sticky Note"),
+    CROP_SHARE("Snap Table"),
+    SIGNATURE("Sign")
+}
+
+enum class HighlightColorOption(val label: String, val argb: Long) {
+    YELLOW("Yellow", 0x55FFEB3B),
+    GREEN("Green", 0x5569F0AE),
+    CYAN("Cyan", 0x5540C4FF),
+    PINK("Pink", 0x55FF80AB)
 }
 
 data class BookItem(
@@ -40,17 +50,17 @@ data class BookItem(
     val shortBookName: String,
     val fileSizeBytes: Long,
     val pageCount: Int,
-    val lastReadPage: Int = 0, // 0-indexed
-    val printedPageOffset: Int = 0, // printedPage = pdfPage1Based - offset
+    val lastReadPage: Int = 0,
+    val printedPageOffset: Int = 0,
     val lastOpenedEpochMs: Long = System.currentTimeMillis()
 )
 
 data class ChapterNode(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
-    val startPage: Int, // 1-based PDF page
-    val endPage: Int,   // 1-based PDF page (inclusive)
-    val depth: Int,     // 0 = Part, 1 = Chapter, 2+ = Subtopic
+    val startPage: Int,
+    val endPage: Int,
+    val depth: Int,
     val orderIndex: Int = 1
 ) {
     val pageSpan: Int get() = (endPage - startPage + 1).coerceAtLeast(1)
@@ -84,15 +94,19 @@ data class ExportedFileItem(
 )
 
 data class HighlightRect(
+    val id: String = UUID.randomUUID().toString(),
     val pageIndex: Int,
     val leftFrac: Float,
     val topFrac: Float,
     val rightFrac: Float,
     val bottomFrac: Float,
-    val colorArgb: Long = 0x55FFEB3B
+    val colorArgb: Long = HighlightColorOption.YELLOW.argb,
+    val isUnderline: Boolean = false,
+    val label: String = ""
 )
 
 data class InkStroke(
+    val id: String = UUID.randomUUID().toString(),
     val pageIndex: Int,
     val pointsFrac: List<Pair<Float, Float>>,
     val colorArgb: Long = 0xFFD93829
@@ -104,6 +118,21 @@ data class StickyNoteItem(
     val xFrac: Float,
     val yFrac: Float,
     val text: String
+)
+
+data class SignatureStamp(
+    val id: String = UUID.randomUUID().toString(),
+    val pageIndex: Int,
+    val xFrac: Float,
+    val yFrac: Float,
+    val strokesFrac: List<List<Pair<Float, Float>>>
+)
+
+data class BookAnnotations(
+    val highlights: List<HighlightRect> = emptyList(),
+    val strokes: List<InkStroke> = emptyList(),
+    val notes: List<StickyNoteItem> = emptyList(),
+    val signatures: List<SignatureStamp> = emptyList()
 )
 
 fun formatFileSize(bytes: Long): String {

@@ -1,12 +1,11 @@
-# PDF360 v2.0 — Pro PDF Reader, Editor & Smart Chapter Splitter
+# PDF360 v3.0 Release — 120 Hz PDF Viewer, Full Editor & Smart Chapter Splitter
 
 Built for massive textbooks (**4 GB – 10 GB+, 10,000+ pages**), completely offline, with **Deep AMOLED** and **Warm Paper** themes.
 
-## What's New in Phase 2 (`v2.0.0`, `versionCode = 2`)
-- **True Full-Screen + Keep Screen On:** Tap any page to hide/show controls and keep the screen awake while studying.
-- **Multi-Tab Books:** Keep multiple giant textbooks open simultaneously and switch between them in 1 tap.
-- **2-Column Snap Mode:** Switch smoothly between Full Page, Left Column, and Right Column with a floating `L / R` button.
-- **Text Reflow (E-Book Mode):** Converts dense textbook pages into clean, resizable paragraphs.
-- **Password-Protected PDF Unlock:** Prompts and unlocks encrypted PDFs cleanly even when opened from WhatsApp or File Manager.
-- **Chapter-Grouped Search:** Organizes keyword matches under their chapter names with 1-tap Jump-Back return.
-- **In-Place Update Ready:** Uses the exact same `app/pdf360-signing.jks` key and `applicationId` (`com.pdf360.app`) as `v1.0`, so `v2.0` installs directly on top of `v1.0` with zero data loss.
+## What's New in Phase 3 (`v3.0.0`, `versionCode = 3` — Signed Release APK)
+- **True 120 Hz + Release Build Performance:** Requests peak display refresh rate (120 Hz / 144 Hz), enables hardware acceleration, pre-fetches adjacent pages in the background, and builds a **Signed Release APK** (`PDF360-v3-Release-APK`) instead of Debug for butter-smooth zero-lag scrolling.
+- **Permanent Instant Annotations:** 4-color Highlights, Underlines, Freehand Ink, Sticky Notes, and Quick Signature save instantly in a tiny sidecar file (zero waiting on 10 GB books) and are **automatically baked into any chapter you export**.
+- **Study Notes Drawer & 1-Tap Revision Summary PDF:** Tap any saved note or highlight to jump straight to that page, or export a clean Revision Summary PDF.
+- **Visual Page Organizer Grid:** Reorder, Rotate, Delete, or Insert Blank Note Pages and save a clean organized PDF.
+- **Crisp Table / Flowchart Crop-Share:** Box any table or diagram on a page to share a razor-sharp high-res PNG straight to WhatsApp/Telegram.
+- **In-Place Update Ready:** Uses the exact same `app/pdf360-signing.jks` key and `applicationId` (`com.pdf360.app`) so `v3.0` installs directly on top of `v1.0`/`v2.0`.

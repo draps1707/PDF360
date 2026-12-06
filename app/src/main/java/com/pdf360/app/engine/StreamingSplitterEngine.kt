@@ -4,6 +4,9 @@ import android.content.Context
 import android.net.Uri
 import com.pdf360.app.model.ChapterNode
 import com.pdf360.app.model.ExportedFileItem
+import com.pdf360.app.data.AnnotationStore
+import com.pdf360.app.data.BookIndexStore
+import com.pdf360.app.model.BookAnnotations
 import com.pdf360.app.model.SplitNamingConfig
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -119,6 +122,8 @@ class StreamingSplitterEngine(private val context: Context) : PdfCoreEngine {
         context.contentResolver.openInputStream(sourceUri)?.use { stream ->
             PDDocument.load(stream, diskMemorySetting()).use { sourceDoc ->
                 val maxPage = sourceDoc.numberOfPages
+                val bookId = BookIndexStore(context).loadBooks().find { it.uriString == sourceUri.toString() }?.id
+                val savedAnnotations = if (bookId != null) AnnotationStore(context).load(bookId) else BookAnnotations()
 
                 if (mergeIntoSingleFile) {
                     onProgress(0, chapters.size, "Building Study Pack...")
@@ -128,7 +133,8 @@ class StreamingSplitterEngine(private val context: Context) : PdfCoreEngine {
                             val from = (ch.startPage - 1).coerceIn(0, maxPage - 1)
                             val to = (ch.endPage - 1).coerceIn(from, maxPage - 1)
                             for (p in from..to) {
-                                mergedDoc.importPage(sourceDoc.getPage(p))
+                                val imported = mergedDoc.importPage(sourceDoc.getPage(p))
+                                StudyExportEngine.bakeAnnotationsOntoPage(mergedDoc, imported, p, savedAnnotations)
                             }
                         }
                         val first = chapters.first()
@@ -163,7 +169,8 @@ class StreamingSplitterEngine(private val context: Context) : PdfCoreEngine {
                             val from = (ch.startPage - 1).coerceIn(0, maxPage - 1)
                             val to = (ch.endPage - 1).coerceIn(from, maxPage - 1)
                             for (p in from..to) {
-                                outDoc.importPage(sourceDoc.getPage(p))
+                                val imported = outDoc.importPage(sourceDoc.getPage(p))
+                                StudyExportEngine.bakeAnnotationsOntoPage(outDoc, imported, p, savedAnnotations)
                             }
                             outDoc.save(outFile)
                         }

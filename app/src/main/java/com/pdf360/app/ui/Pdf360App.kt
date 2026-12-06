@@ -21,6 +21,7 @@ import com.pdf360.app.model.AppThemeMode
 import com.pdf360.app.model.BookItem
 import com.pdf360.app.ui.screens.ExportQueueScreen
 import com.pdf360.app.ui.screens.LibraryScreen
+import com.pdf360.app.ui.screens.PageOrganizerScreen
 import com.pdf360.app.ui.screens.ReaderEditorScreen
 import com.pdf360.app.ui.screens.SplitterScreen
 import kotlinx.coroutines.launch
@@ -29,6 +30,7 @@ sealed class Pdf360Screen {
     data object Library : Pdf360Screen()
     data class Reader(val book: BookItem) : Pdf360Screen()
     data class Splitter(val book: BookItem) : Pdf360Screen()
+    data class Organizer(val book: BookItem, val startPage: Int) : Pdf360Screen()
     data object Exports : Pdf360Screen()
 }
 
@@ -138,6 +140,7 @@ fun Pdf360App(
                 onPickPdf = { uri -> importAndOpenBook(uri, openSplitterDirectly = false) },
                 onOpenReader = { book -> addOrSelectTab(book) },
                 onOpenSplitter = { book -> currentScreen = Pdf360Screen.Splitter(book) },
+                onOpenOrganizer = { currentPage -> currentScreen = Pdf360Screen.Organizer(screen.book, currentPage) },
                 onOpenExports = { currentScreen = Pdf360Screen.Exports }
             )
         }
@@ -186,6 +189,16 @@ fun Pdf360App(
                     addOrSelectTab(fresh)
                 },
                 onOpenExports = { currentScreen = Pdf360Screen.Exports }
+            )
+        }
+
+        is Pdf360Screen.Organizer -> {
+            PageOrganizerScreen(
+                book = screen.book,
+                startAroundPageZeroBased = screen.startPage,
+                store = store,
+                onBack = { currentScreen = Pdf360Screen.Reader(screen.book) },
+                onExported = { currentScreen = Pdf360Screen.Exports }
             )
         }
 
