@@ -14,6 +14,12 @@ enum class ReaderColorMode(val label: String) {
     SMART_AMOLED("Smart AMOLED")
 }
 
+enum class ColumnSnapMode(val label: String) {
+    FULL_PAGE("Full"),
+    LEFT_COLUMN("Left Col"),
+    RIGHT_COLUMN("Right Col")
+}
+
 enum class SplitDepthLevel(val label: String, val depthIndex: Int) {
     PARTS("Parts", 0),
     CHAPTERS("Chapters", 1),
@@ -49,6 +55,17 @@ data class ChapterNode(
 ) {
     val pageSpan: Int get() = (endPage - startPage + 1).coerceAtLeast(1)
 }
+
+data class SearchHit(
+    val pageIndexZeroBased: Int,
+    val chapterTitle: String,
+    val snippet: String
+)
+
+data class ChapterSearchGroup(
+    val chapterTitle: String,
+    val hits: List<SearchHit>
+)
 
 data class SplitNamingConfig(
     val shortBookName: String,

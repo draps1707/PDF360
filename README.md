@@ -1,15 +1,12 @@
-# PDF360 — Android PDF Viewer, Editor & Smart Chapter Splitter (Phase 1)
+# PDF360 v2.0 — Pro PDF Reader, Editor & Smart Chapter Splitter
 
 Built for massive textbooks (**4 GB – 10 GB+, 10,000+ pages**), completely offline, with **Deep AMOLED** and **Warm Paper** themes.
 
-## In-Place Updates Built In
-This project includes a permanent signing key (`app/pdf360-signing.jks`) wired into Gradle so every future APK built on GitHub installs **directly on top of your existing PDF360 app** without losing your bookshelf, reading progress, or cached chapter maps.
-- Keep your GitHub repository **Private** (since your personal update key is inside `app/pdf360-signing.jks`).
-- Never delete `app/pdf360-signing.jks` or change `applicationId = "com.pdf360.app"`.
-- For each future update, we simply bump `versionCode` (`1 -> 2 -> 3...`).
-
-## How to Build the APK on GitHub (No Android Studio Needed)
-1. Create a new **Private** repository on GitHub named `PDF360`.
-2. Unzip `PDF360_GitHub_Ready.zip` and upload all files inside the `PDF360` folder (including `.github` and `app/pdf360-signing.jks`).
-3. Open the **Actions** tab → **Build PDF360 APK** → **Run workflow**.
-4. Wait ~2–3 minutes, open the finished run, and download **`PDF360-Debug-APK`** to install on your phone.
+## What's New in Phase 2 (`v2.0.0`, `versionCode = 2`)
+- **True Full-Screen + Keep Screen On:** Tap any page to hide/show controls and keep the screen awake while studying.
+- **Multi-Tab Books:** Keep multiple giant textbooks open simultaneously and switch between them in 1 tap.
+- **2-Column Snap Mode:** Switch smoothly between Full Page, Left Column, and Right Column with a floating `L / R` button.
+- **Text Reflow (E-Book Mode):** Converts dense textbook pages into clean, resizable paragraphs.
+- **Password-Protected PDF Unlock:** Prompts and unlocks encrypted PDFs cleanly even when opened from WhatsApp or File Manager.
+- **Chapter-Grouped Search:** Organizes keyword matches under their chapter names with 1-tap Jump-Back return.
+- **In-Place Update Ready:** Uses the exact same `app/pdf360-signing.jks` key and `applicationId` (`com.pdf360.app`) as `v1.0`, so `v2.0` installs directly on top of `v1.0` with zero data loss.

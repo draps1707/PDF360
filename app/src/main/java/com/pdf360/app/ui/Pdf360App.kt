@@ -3,11 +3,20 @@ package com.pdf360.app.ui
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
 import com.pdf360.app.data.BookIndexStore
 import com.pdf360.app.engine.FilenameFormatter
 import com.pdf360.app.engine.StreamingViewerEngine
+import com.pdf360.app.engine.TextAndSearchEngine
+import com.pdf360.app.engine.UnlockResult
 import com.pdf360.app.model.AppThemeMode
 import com.pdf360.app.model.BookItem
 import com.pdf360.app.ui.screens.ExportQueueScreen
@@ -33,19 +42,30 @@ fun Pdf360App(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val store = remember { BookIndexStore(context) }
+    val textSearchEngine = remember { TextAndSearchEngine(context) }
 
     var books by remember { mutableStateOf(store.loadBooks()) }
     var currentScreen by remember { mutableStateOf<Pdf360Screen>(Pdf360Screen.Library) }
 
-    fun importAndOpenBook(uri: Uri, openSplitterDirectly: Boolean = false) {
+    // Phase 2: Multi-Tab Open Books (switch between multiple textbooks instantly!)
+    val openTabs = remember { mutableStateListOf<BookItem>() }
+
+    // Phase 2: Password-Protected PDF unlock state
+    var lockedUri by remember { mutableStateOf<Uri?>(null) }
+    var lockedError by remember { mutableStateOf<String?>(null) }
+
+    fun addOrSelectTab(book: BookItem) {
+        val idx = openTabs.indexOfFirst { it.id == book.id }
+        if (idx >= 0) openTabs[idx] = book else openTabs.add(book)
+        currentScreen = Pdf360Screen.Reader(book)
+    }
+
+    fun finishOpeningBook(uri: Uri, originalDisplayName: String?, originalSize: Long, openSplitterDirectly: Boolean) {
         scope.launch {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
-            val (name, size) = queryFileMeta(context, uri)
+            val (queriedName, queriedSize) = queryFileMeta(context, uri)
+            val name = originalDisplayName ?: queriedName
+            val size = if (originalSize > 0L) originalSize else queriedSize
+
             val viewer = StreamingViewerEngine(context)
             val pages = runCatching { viewer.open(uri) }.getOrDefault(0)
             viewer.close()
@@ -64,10 +84,40 @@ fun Pdf360App(
             )
             store.saveBook(book)
             books = store.loadBooks()
-            currentScreen = if (openSplitterDirectly) {
-                Pdf360Screen.Splitter(book)
+            if (openSplitterDirectly) {
+                currentScreen = Pdf360Screen.Splitter(book)
             } else {
-                Pdf360Screen.Reader(book)
+                addOrSelectTab(book)
+            }
+        }
+    }
+
+    fun importAndOpenBook(uri: Uri, openSplitterDirectly: Boolean = false) {
+        scope.launch {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            val (name, size) = queryFileMeta(context, uri)
+
+            // Try opening directly with 64-bit PdfRenderer first (instant for 4-10 GB files!)
+            val viewer = StreamingViewerEngine(context)
+            val directPages = runCatching { viewer.open(uri) }.getOrElse { -1 }
+            viewer.close()
+
+            if (directPages > 0) {
+                finishOpeningBook(uri, name, size, openSplitterDirectly)
+            } else {
+                // Likely password-protected: check cleanly
+                when (textSearchEngine.checkOrUnlock(uri, null)) {
+                    is UnlockResult.NeedsPassword -> {
+                        lockedUri = uri
+                        lockedError = null
+                    }
+                    else -> finishOpeningBook(uri, name, size, openSplitterDirectly)
+                }
             }
         }
     }
@@ -86,7 +136,7 @@ fun Pdf360App(
                 themeMode = themeMode,
                 onThemeModeChange = onThemeModeChange,
                 onPickPdf = { uri -> importAndOpenBook(uri, openSplitterDirectly = false) },
-                onOpenReader = { book -> currentScreen = Pdf360Screen.Reader(book) },
+                onOpenReader = { book -> addOrSelectTab(book) },
                 onOpenSplitter = { book -> currentScreen = Pdf360Screen.Splitter(book) },
                 onOpenExports = { currentScreen = Pdf360Screen.Exports }
             )
@@ -95,7 +145,19 @@ fun Pdf360App(
         is Pdf360Screen.Reader -> {
             ReaderEditorScreen(
                 book = screen.book,
+                openTabs = openTabs,
                 store = store,
+                onSwitchTab = { tabBook ->
+                    val fresh = store.loadBooks().find { it.id == tabBook.id } ?: tabBook
+                    addOrSelectTab(fresh)
+                },
+                onCloseTab = { tabBook ->
+                    openTabs.removeAll { it.id == tabBook.id }
+                    if (tabBook.id == screen.book.id) {
+                        val fallback = openTabs.lastOrNull()
+                        currentScreen = if (fallback != null) Pdf360Screen.Reader(fallback) else Pdf360Screen.Library
+                    }
+                },
                 onBack = {
                     books = store.loadBooks()
                     currentScreen = Pdf360Screen.Library
@@ -121,7 +183,7 @@ fun Pdf360App(
                     store.updateReadingProgress(screen.book.id, pageZeroBased)
                     books = store.loadBooks()
                     val fresh = books.find { it.id == screen.book.id } ?: screen.book.copy(lastReadPage = pageZeroBased)
-                    currentScreen = Pdf360Screen.Reader(fresh)
+                    addOrSelectTab(fresh)
                 },
                 onOpenExports = { currentScreen = Pdf360Screen.Exports }
             )
@@ -133,6 +195,66 @@ fun Pdf360App(
                 onBack = { currentScreen = Pdf360Screen.Library }
             )
         }
+    }
+
+    // Phase 2: Password-Protected PDF Unlock Dialog
+    lockedUri?.let { uri ->
+        var password by remember { mutableStateOf("") }
+        var isUnlocking by remember { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { if (!isUnlocking) lockedUri = null },
+            title = { Text("Password-Protected PDF") },
+            text = {
+                Column {
+                    Text("Enter the password to unlock and open this PDF in PDF360.")
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("PDF Password") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true
+                    )
+                    lockedError?.let { err ->
+                        Spacer(Modifier.height(6.dp))
+                        Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isUnlocking && password.isNotEmpty(),
+                    onClick = {
+                        isUnlocking = true
+                        scope.launch {
+                            val (origName, origSize) = queryFileMeta(context, uri)
+                            when (val res = textSearchEngine.checkOrUnlock(uri, password)) {
+                                is UnlockResult.Unlocked -> {
+                                    lockedUri = null
+                                    finishOpeningBook(res.unlockedUri, origName, origSize, false)
+                                }
+                                is UnlockResult.WrongPassword -> {
+                                    lockedError = res.message
+                                }
+                                else -> {
+                                    lockedUri = null
+                                    finishOpeningBook(uri, origName, origSize, false)
+                                }
+                            }
+                            isUnlocking = false
+                        }
+                    }
+                ) {
+                    Text(if (isUnlocking) "Unlocking..." else "Unlock")
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !isUnlocking, onClick = { lockedUri = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 
