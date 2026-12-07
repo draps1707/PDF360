@@ -60,6 +60,26 @@ class BookIndexStore(context: Context) {
         booksFile.writeText(arr.toString())
     }
 
+    fun removeBook(bookId: String) {
+        val remaining = loadBooks().filterNot { it.id == bookId }
+        val arr = JSONArray()
+        remaining.forEach { b ->
+            arr.put(JSONObject().apply {
+                put("id", b.id)
+                put("uriString", b.uriString)
+                put("displayName", b.displayName)
+                put("shortBookName", b.shortBookName)
+                put("fileSizeBytes", b.fileSizeBytes)
+                put("pageCount", b.pageCount)
+                put("lastReadPage", b.lastReadPage)
+                put("printedPageOffset", b.printedPageOffset)
+                put("lastOpenedEpochMs", b.lastOpenedEpochMs)
+            })
+        }
+        booksFile.writeText(arr.toString())
+        File(storeDir, "outline_${bookId}.json").delete()
+    }
+
     fun updateReadingProgress(bookId: String, lastPage: Int) {
         val books = loadBooks().map {
             if (it.id == bookId) it.copy(

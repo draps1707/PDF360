@@ -31,7 +31,7 @@ enum class SplitMode(val label: String) {
 data class MultiBookMergeItem(
     val id: String = UUID.randomUUID().toString(),
     val book: BookItem,
-    val pageRangeText: String = "" // blank = all pages, or e.g. "1-40"
+    val pageRangeText: String = ""
 )
 
 enum class SplitDepthLevel(val label: String, val depthIndex: Int) {
@@ -46,6 +46,7 @@ enum class EditorTool(val label: String) {
     UNDERLINE("Underline"),
     INK("Draw"),
     NOTE("Sticky Note"),
+    TEXT_BOX("Text Box"),
     CROP_SHARE("Snap Table"),
     SIGNATURE("Sign")
 }
@@ -134,6 +135,14 @@ data class StickyNoteItem(
     val text: String
 )
 
+data class TextBoxAnnotation(
+    val id: String = UUID.randomUUID().toString(),
+    val pageIndex: Int,
+    val xFrac: Float,
+    val yFrac: Float,
+    val text: String
+)
+
 data class SignatureStamp(
     val id: String = UUID.randomUUID().toString(),
     val pageIndex: Int,
@@ -146,7 +155,9 @@ data class BookAnnotations(
     val highlights: List<HighlightRect> = emptyList(),
     val strokes: List<InkStroke> = emptyList(),
     val notes: List<StickyNoteItem> = emptyList(),
-    val signatures: List<SignatureStamp> = emptyList()
+    val textBoxes: List<TextBoxAnnotation> = emptyList(),
+    val signatures: List<SignatureStamp> = emptyList(),
+    val bookmarkedPages: List<Int> = emptyList()
 )
 
 fun formatFileSize(bytes: Long): String {

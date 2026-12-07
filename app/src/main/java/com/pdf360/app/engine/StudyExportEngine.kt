@@ -157,7 +157,8 @@ class StudyExportEngine(private val context: Context) {
             val pageH = annotations.highlights.filter { it.pageIndex == sourcePageIndex }
             val pageS = annotations.strokes.filter { it.pageIndex == sourcePageIndex }
             val pageSig = annotations.signatures.filter { it.pageIndex == sourcePageIndex }
-            if (pageH.isEmpty() && pageS.isEmpty() && pageSig.isEmpty()) return
+            val pageTextBoxes = annotations.textBoxes.filter { it.pageIndex == sourcePageIndex }
+            if (pageH.isEmpty() && pageS.isEmpty() && pageSig.isEmpty() && pageTextBoxes.isEmpty()) return
 
             val box = page.mediaBox ?: PDRectangle.A4
             val w = box.width
@@ -215,6 +216,16 @@ class StudyExportEngine(private val context: Context) {
                             cs.stroke()
                         }
                     }
+                }
+
+                pageTextBoxes.forEach { tb ->
+                    val safe = tb.text.replace(Regex("""[^\x20-\x7E]"""), " ")
+                    cs.setNonStrokingColor(20, 45, 95)
+                    cs.beginText()
+                    cs.setFont(PDType1Font.HELVETICA_BOLD, 11f)
+                    cs.newLineAtOffset(tb.xFrac * w, h - tb.yFrac * h)
+                    cs.showText(safe.take(90))
+                    cs.endText()
                 }
             }
         }

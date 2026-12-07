@@ -1,16 +1,18 @@
-# PDF360 v5.0 FINAL Release — 120 Hz Viewer, Full Editor, 5-Mode Master Splitter & Offline Small AI
+# PDF360 v6.0 COMPLETE EDITION — 120 Hz Reader, Full Editor, 5-Mode Splitter & Offline Small AI
 
 Complete, offline, zero-subscription Android PDF suite built for massive **4 GB – 10 GB+ / 10,000+ page** textbooks.
 
-## What's Inside the Final `v5.0.0` Release (`versionCode = 5`)
-- **120 Hz Pro Reader (Phases 1–2):** Direct-from-storage streaming, Deep AMOLED + Warm Paper + Auto Day/Night, Auto Margin Crop, Smart Dark Mode (preserves photo & diagram colors), Jump-Back pill, True Full-Screen, Keep Screen On, Multi-Tab Books, 2-Column Snap (`L / R`), Text Reflow, Password Unlock, and Chapter-Grouped Search.
-- **Full Editor & Study Suite (Phase 3):** Permanent instant sidecar Highlights (4 colors), Underlines, Freehand Ink, Sticky Notes, and Reusable Signature (all auto-baked into exported chapters!), Study Notes Drawer with 1-Tap Revision Summary PDF, Visual Page Organizer Grid, and Crisp Table/Flowchart Crop-Share.
-- **5-Mode Master Splitter & Toolkit (Phase 4):** Chapters (preserving nested Sub-Bookmarks!), Custom Page Ranges, Split Every X Pages, Split by Max MB (WhatsApp/Email), Visual Tap-Scissors, exact `Chapter Name - Book Name - Page Range.pdf` formatting, Multi-Book Study Pack Merger, Photos-to-PDF, and Zero-Bloat cleanup.
-- **Offline Small AI Brain (Phase 5 Final):**
-  - **AI Scan TOC:** Reads printed Tables of Contents on books without bookmarks and **auto-calibrates the Printed Page Offset**.
-  - **AI Verify Pages ("No Mistake" Guard):** Verifies chapter start pages against actual page headings and offers **1-Tap Auto-Fix** if a bookmark is off by 1–2 pages.
-  - **AI Clean Names:** Strips ugly publisher/ISBN junk and fixes ALL-CAPS titles cleanly.
-  - **Meaning-Based Concept Search:** Finds chapters by meaning and tolerates spelling typos (e.g. searching *"high blood pressure"* finds *"Hypertensive Vascular Disease"*).
+## What's New in `v6.0.0` Complete Edition (`versionCode = 6`)
+1. **Select & Copy Text:** Long-press any page (or tap **Select Text**) to select, copy, or share exact text, plus native text selection in Reflow Mode.
+2. **Double-Tap Zoom, Zoom +/- & Pan (1x – 4x)** for dense tables, diagrams, and footnotes.
+3. **In-Reader Table of Contents (Chapters):** Jump to any chapter without leaving the reader.
+4. **Quick Page Bookmark Ribbon:** 1-tap bookmark on any page + Bookmarks tab in the Study Drawer.
+5. **Horizontal Book-Flip Mode:** Toggle smoothly between vertical continuous scroll and left/right book-flip paging.
+6. **Undo & Clear-Page Eraser** for all annotations.
+7. **Tap Sticky Note Directly on Page** to read, edit, or delete it right there.
+8. **Typed Text Box Tool** (saved instantly and auto-baked into exported chapters).
+9. **Direct Android Print** straight from the reader.
+10. **Compress / Shrink PDF** & **Password-Lock PDF** right inside Exported PDFs.
+11. **Bookshelf Search & Remove from Shelf** (without deleting the PDF from your phone).
 
-## In-Place Update Ready
-Uses your exact same permanent signing key (`app/pdf360-signing.jks`) and `applicationId` (`com.pdf360.app`), so **`PDF360-v5-FINAL-Release-APK`** installs directly on top of any earlier version with zero data loss.
+Uses your exact same permanent signing key (`app/pdf360-signing.jks`) so **`PDF360-v6-COMPLETE-Release-APK`** installs directly on top of `v5.0` with zero data loss.

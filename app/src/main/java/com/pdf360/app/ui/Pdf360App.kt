@@ -138,6 +138,11 @@ fun Pdf360App(
                 onPickPdf = { uri -> importAndOpenBook(uri, openSplitterDirectly = false) },
                 onOpenReader = { book -> addOrSelectTab(book) },
                 onOpenSplitter = { book -> currentScreen = Pdf360Screen.Splitter(book) },
+                onRemoveBook = { book ->
+                    store.removeBook(book.id)
+                    openTabs.removeAll { it.id == book.id }
+                    books = store.loadBooks()
+                },
                 onOpenMultiBookMerge = { currentScreen = Pdf360Screen.MultiBookMerge },
                 onPickPhotosToPdf = { uris ->
                     scope.launch {

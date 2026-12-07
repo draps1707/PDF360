@@ -29,19 +29,30 @@ fun LibraryScreen(
     onPickPdf: (Uri) -> Unit,
     onOpenReader: (BookItem) -> Unit,
     onOpenSplitter: (BookItem) -> Unit,
+    onRemoveBook: (BookItem) -> Unit,
     onOpenMultiBookMerge: () -> Unit,
     onPickPhotosToPdf: (List<Uri>) -> Unit,
     onOpenExports: () -> Unit
 ) {
+    val pdfPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) onPickPdf(uri)
+    }
+
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) onPickPhotosToPdf(uris)
     }
-    val pdfPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) onPickPdf(uri)
+
+    var shelfSearch by remember { mutableStateOf("") }
+    val filteredBooks = remember(books, shelfSearch) {
+        if (shelfSearch.isBlank()) books
+        else books.filter {
+            it.shortBookName.contains(shelfSearch, ignoreCase = true) ||
+                it.displayName.contains(shelfSearch, ignoreCase = true)
+        }
     }
 
     Scaffold(
@@ -51,7 +62,7 @@ fun LibraryScreen(
                     Column {
                         Text("PDF360", fontWeight = FontWeight.Bold)
                         Text(
-                            "4 GB – 10 GB Ready • Offline",
+                            "120 Hz • 4–10 GB Ready • Complete Edition",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -95,11 +106,11 @@ fun LibraryScreen(
                 .padding(padding)
                 .padding(horizontal = 16.dp)
         ) {
-            // Theme mode quick strip
+            // Theme quick strip
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 8.dp),
+                    .padding(vertical = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 AppThemeMode.entries.forEach { mode ->
@@ -111,49 +122,42 @@ fun LibraryScreen(
                 }
             }
 
+            // Toolkit strip
             Row(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                FilledTonalButton(
-                    onClick = onOpenMultiBookMerge,
-                    modifier = Modifier.weight(1f)
-                ) {
+                FilledTonalButton(onClick = onOpenMultiBookMerge, modifier = Modifier.weight(1f)) {
                     Icon(Icons.Default.MergeType, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Merge Books")
                 }
-                FilledTonalButton(
-                    onClick = { photoPicker.launch(arrayOf("image/*")) },
-                    modifier = Modifier.weight(1f)
-                ) {
+                FilledTonalButton(onClick = { photoPicker.launch(arrayOf("image/*")) }, modifier = Modifier.weight(1f)) {
                     Icon(Icons.Default.PhotoLibrary, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Photos → PDF")
                 }
             }
 
-            if (books.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(24.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.MenuBook,
-                            contentDescription = null,
-                            modifier = Modifier.size(64.dp),
-                            tint = MaterialTheme.colorScheme.primary
-                        )
+            // Bookshelf Search Bar
+            if (books.isNotEmpty()) {
+                OutlinedTextField(
+                    value = shelfSearch,
+                    onValueChange = { shelfSearch = it },
+                    placeholder = { Text("Search your bookshelf...") },
+                    leadingIcon = { Icon(Icons.Default.Search, null) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
+                )
+            }
+
+            if (filteredBooks.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
+                        Icon(Icons.Default.MenuBook, null, Modifier.size(64.dp), tint = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.height(16.dp))
-                        Text(
-                            "Your PDF360 Bookshelf",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Text("Your PDF360 Bookshelf", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.height(8.dp))
                         Text(
                             "Open any massive textbook (even 4 GB – 10 GB / 10,000+ pages). PDF360 reads directly from phone storage with zero upload and zero subscription.",
@@ -167,11 +171,12 @@ fun LibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     contentPadding = PaddingValues(bottom = 92.dp, top = 4.dp)
                 ) {
-                    items(books, key = { it.id }) { book ->
+                    items(filteredBooks, key = { it.id }) { book ->
                         BookCard(
                             book = book,
                             onRead = { onOpenReader(book) },
-                            onSplit = { onOpenSplitter(book) }
+                            onSplit = { onOpenSplitter(book) },
+                            onRemove = { onRemoveBook(book) }
                         )
                     }
                 }
@@ -184,11 +189,10 @@ fun LibraryScreen(
 private fun BookCard(
     book: BookItem,
     onRead: () -> Unit,
-    onSplit: () -> Unit
+    onSplit: () -> Unit,
+    onRemove: () -> Unit
 ) {
-    val progress = if (book.pageCount > 0) {
-        (book.lastReadPage + 1).toFloat() / book.pageCount.toFloat()
-    } else 0f
+    val progress = if (book.pageCount > 0) (book.lastReadPage + 1).toFloat() / book.pageCount.toFloat() else 0f
 
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -196,13 +200,19 @@ private fun BookCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = book.shortBookName,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = book.shortBookName,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onRemove, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.Close, contentDescription = "Remove from shelf", modifier = Modifier.size(18.dp))
+                }
+            }
             Spacer(Modifier.height(4.dp))
             Text(
                 text = "${book.pageCount} pages  •  ${formatFileSize(book.fileSizeBytes)}  •  p.${book.lastReadPage + 1}",
@@ -210,28 +220,16 @@ private fun BookCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(Modifier.height(10.dp))
-            LinearProgressIndicator(
-                progress = { progress.coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth()
-            )
+            LinearProgressIndicator(progress = { progress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(12.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Button(
-                    onClick = onRead,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Default.ChromeReaderMode, contentDescription = null, modifier = Modifier.size(18.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(onClick = onRead, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Default.ChromeReaderMode, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Read / Edit")
                 }
-                FilledTonalButton(
-                    onClick = onSplit,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Default.ContentCut, contentDescription = null, modifier = Modifier.size(18.dp))
+                FilledTonalButton(onClick = onSplit, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Default.ContentCut, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Split Chapters")
                 }

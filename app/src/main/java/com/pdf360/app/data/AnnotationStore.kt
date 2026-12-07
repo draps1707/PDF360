@@ -6,12 +6,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-/**
- * Sidecar annotation store:
- * Saves Highlights, Underlines, Freehand Ink, Sticky Notes, and Signatures in a tiny JSON file
- * per book so annotating a 10 GB textbook happens in ~1 millisecond instead of re-saving 10 GB.
- * When splitting/exporting a chapter, PDF360 automatically bakes these annotations into the output PDF!
- */
 class AnnotationStore(context: Context) {
 
     private val dir = File(context.filesDir, "pdf360_annotations").apply { mkdirs() }
@@ -66,6 +60,18 @@ class AnnotationStore(context: Context) {
                 )
             }
 
+            val tbArr = root.optJSONArray("textBoxes") ?: JSONArray()
+            val textBoxes = (0 until tbArr.length()).map { i ->
+                val o = tbArr.getJSONObject(i)
+                TextBoxAnnotation(
+                    id = o.optString("id", "tb_$i"),
+                    pageIndex = o.getInt("pageIndex"),
+                    xFrac = o.getDouble("xFrac").toFloat(),
+                    yFrac = o.getDouble("yFrac").toFloat(),
+                    text = o.getString("text")
+                )
+            }
+
             val sigArr = root.optJSONArray("signatures") ?: JSONArray()
             val signatures = (0 until sigArr.length()).map { i ->
                 val o = sigArr.getJSONObject(i)
@@ -78,7 +84,10 @@ class AnnotationStore(context: Context) {
                 )
             }
 
-            BookAnnotations(highlights, strokes, notes, signatures)
+            val bmArr = root.optJSONArray("bookmarkedPages") ?: JSONArray()
+            val bookmarks = (0 until bmArr.length()).map { i -> bmArr.getInt(i) }.distinct().sorted()
+
+            BookAnnotations(highlights, strokes, notes, textBoxes, signatures, bookmarks)
         }.getOrDefault(BookAnnotations())
     }
 
@@ -124,6 +133,17 @@ class AnnotationStore(context: Context) {
                     })
                 }
             })
+            put("textBoxes", JSONArray().apply {
+                annotations.textBoxes.forEach { tb ->
+                    put(JSONObject().apply {
+                        put("id", tb.id)
+                        put("pageIndex", tb.pageIndex)
+                        put("xFrac", tb.xFrac.toDouble())
+                        put("yFrac", tb.yFrac.toDouble())
+                        put("text", tb.text)
+                    })
+                }
+            })
             put("signatures", JSONArray().apply {
                 annotations.signatures.forEach { sig ->
                     put(JSONObject().apply {
@@ -134,6 +154,9 @@ class AnnotationStore(context: Context) {
                         put("strokes", encodeStrokeList(sig.strokesFrac))
                     })
                 }
+            })
+            put("bookmarkedPages", JSONArray().apply {
+                annotations.bookmarkedPages.distinct().sorted().forEach { put(it) }
             })
         }
         File(dir, "ann_${bookId}.json").writeText(root.toString())
