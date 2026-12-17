@@ -1,6 +1,7 @@
 package com.pdf360.app.data
 
 import android.content.Context
+import com.pdf360.app.engine.StorageManager
 import com.pdf360.app.model.BookItem
 import com.pdf360.app.model.ChapterNode
 import com.pdf360.app.model.ExportedFileItem
@@ -10,10 +11,9 @@ import java.io.File
 
 /**
  * Lightweight JSON persistence for the Bookshelf, last-read page,
- * cached chapter maps (so 4-10 GB books don't need to be re-scanned),
- * and exported split files history.
+ * cached chapter maps, and exported split files history.
  */
-class BookIndexStore(context: Context) {
+class BookIndexStore(private val context: Context) {
 
     private val storeDir = File(context.filesDir, "pdf360_index").apply { mkdirs() }
     private val booksFile = File(storeDir, "books.json")
@@ -42,41 +42,25 @@ class BookIndexStore(context: Context) {
 
     fun saveBook(book: BookItem) {
         val current = loadBooks().filterNot { it.uriString == book.uriString || it.id == book.id }
-        val updated = listOf(book) + current
-        val arr = JSONArray()
-        updated.forEach { b ->
-            arr.put(JSONObject().apply {
-                put("id", b.id)
-                put("uriString", b.uriString)
-                put("displayName", b.displayName)
-                put("shortBookName", b.shortBookName)
-                put("fileSizeBytes", b.fileSizeBytes)
-                put("pageCount", b.pageCount)
-                put("lastReadPage", b.lastReadPage)
-                put("printedPageOffset", b.printedPageOffset)
-                put("lastOpenedEpochMs", b.lastOpenedEpochMs)
-            })
+        writeBooks(listOf(book) + current)
+    }
+
+    fun updateBookUri(bookId: String, newUriString: String): BookItem? {
+        var updatedBook: BookItem? = null
+        val updatedList = loadBooks().map { b ->
+            if (b.id == bookId) {
+                b.copy(uriString = newUriString, lastOpenedEpochMs = System.currentTimeMillis()).also {
+                    updatedBook = it
+                }
+            } else b
         }
-        booksFile.writeText(arr.toString())
+        writeBooks(updatedList)
+        return updatedBook
     }
 
     fun removeBook(bookId: String) {
         val remaining = loadBooks().filterNot { it.id == bookId }
-        val arr = JSONArray()
-        remaining.forEach { b ->
-            arr.put(JSONObject().apply {
-                put("id", b.id)
-                put("uriString", b.uriString)
-                put("displayName", b.displayName)
-                put("shortBookName", b.shortBookName)
-                put("fileSizeBytes", b.fileSizeBytes)
-                put("pageCount", b.pageCount)
-                put("lastReadPage", b.lastReadPage)
-                put("printedPageOffset", b.printedPageOffset)
-                put("lastOpenedEpochMs", b.lastOpenedEpochMs)
-            })
-        }
-        booksFile.writeText(arr.toString())
+        writeBooks(remaining)
         File(storeDir, "outline_${bookId}.json").delete()
     }
 
@@ -87,8 +71,12 @@ class BookIndexStore(context: Context) {
                 lastOpenedEpochMs = System.currentTimeMillis()
             ) else it
         }
+        writeBooks(books)
+    }
+
+    private fun writeBooks(list: List<BookItem>) {
         val arr = JSONArray()
-        books.forEach { b ->
+        list.forEach { b ->
             arr.put(JSONObject().apply {
                 put("id", b.id)
                 put("uriString", b.uriString)
@@ -145,28 +133,35 @@ class BookIndexStore(context: Context) {
             val arr = JSONArray(exportsFile.readText())
             (0 until arr.length()).mapNotNull { i ->
                 val o = arr.getJSONObject(i)
-                val path = o.getString("filePath")
-                if (!File(path).exists()) return@mapNotNull null
-                ExportedFileItem(
+                val item = ExportedFileItem(
                     id = o.getString("id"),
                     fileName = o.getString("fileName"),
-                    filePath = path,
-                    sizeBytes = o.optLong("sizeBytes", File(path).length()),
+                    filePath = o.optString("filePath", ""),
+                    contentUri = o.optString("contentUri", ""),
+                    displayFolder = o.optString("displayFolder", "Downloads/PDF360"),
+                    sizeBytes = o.optLong("sizeBytes", 0L),
                     pageRangeLabel = o.optString("pageRangeLabel", ""),
                     createdAtMs = o.optLong("createdAtMs", System.currentTimeMillis())
                 )
+                if (!StorageManager.exportExists(context, item)) return@mapNotNull null
+                item
             }.sortedByDescending { it.createdAtMs }
         }.getOrDefault(emptyList())
     }
 
     fun recordExport(item: ExportedFileItem) {
-        val updated = listOf(item) + loadExports().filterNot { it.filePath == item.filePath }
+        val updated = listOf(item) + loadExports().filterNot {
+            (item.contentUri.isNotBlank() && it.contentUri == item.contentUri) ||
+                (item.filePath.isNotBlank() && it.filePath == item.filePath)
+        }
         val arr = JSONArray()
-        updated.take(200).forEach { e ->
+        updated.take(300).forEach { e ->
             arr.put(JSONObject().apply {
                 put("id", e.id)
                 put("fileName", e.fileName)
                 put("filePath", e.filePath)
+                put("contentUri", e.contentUri)
+                put("displayFolder", e.displayFolder)
                 put("sizeBytes", e.sizeBytes)
                 put("pageRangeLabel", e.pageRangeLabel)
                 put("createdAtMs", e.createdAtMs)

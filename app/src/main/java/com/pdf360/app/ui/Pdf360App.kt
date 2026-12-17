@@ -3,6 +3,9 @@ package com.pdf360.app.ui
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
@@ -14,6 +17,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.pdf360.app.data.BookIndexStore
 import com.pdf360.app.engine.FilenameFormatter
+import com.pdf360.app.engine.StorageManager
 import com.pdf360.app.engine.StreamingSplitterEngine
 import com.pdf360.app.engine.StreamingViewerEngine
 import com.pdf360.app.engine.TextAndSearchEngine
@@ -56,10 +60,62 @@ fun Pdf360App(
     var lockedUri by remember { mutableStateOf<Uri?>(null) }
     var lockedError by remember { mutableStateOf<String?>(null) }
 
+    // Re-link flow when a book opened from Files/WhatsApp has an expired temporary URI permission
+    var relinkTarget by remember { mutableStateOf<Pair<BookItem, Boolean>?>(null) } // (book, openSplitterAfter)
+
+    val relinkPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { newUri ->
+        val pending = relinkTarget
+        relinkTarget = null
+        if (newUri != null && pending != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    newUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            val (oldBook, openSplitterAfter) = pending
+            val updated = store.updateBookUri(oldBook.id, newUri.toString()) ?: oldBook.copy(uriString = newUri.toString())
+            books = store.loadBooks()
+            if (openSplitterAfter) {
+                currentScreen = Pdf360Screen.Splitter(updated)
+            } else {
+                val idx = openTabs.indexOfFirst { it.id == updated.id }
+                if (idx >= 0) openTabs[idx] = updated else openTabs.add(updated)
+                currentScreen = Pdf360Screen.Reader(updated)
+            }
+        }
+    }
+
+    // System Back navigation: never exit the app from sub-screens
+    BackHandler(enabled = currentScreen !is Pdf360Screen.Library) {
+        when (val s = currentScreen) {
+            is Pdf360Screen.Organizer -> currentScreen = Pdf360Screen.Reader(s.book)
+            else -> {
+                books = store.loadBooks()
+                currentScreen = Pdf360Screen.Library
+            }
+        }
+    }
+
     fun addOrSelectTab(book: BookItem) {
         val idx = openTabs.indexOfFirst { it.id == book.id }
         if (idx >= 0) openTabs[idx] = book else openTabs.add(book)
         currentScreen = Pdf360Screen.Reader(book)
+    }
+
+    fun openBookSafely(book: BookItem, openSplitter: Boolean) {
+        val uri = Uri.parse(book.uriString)
+        if (!StorageManager.canReadUri(context, uri)) {
+            relinkTarget = book to openSplitter
+            return
+        }
+        if (openSplitter) {
+            currentScreen = Pdf360Screen.Splitter(book)
+        } else {
+            addOrSelectTab(book)
+        }
     }
 
     fun finishOpeningBook(uri: Uri, originalDisplayName: String?, originalSize: Long, openSplitterDirectly: Boolean) {
@@ -72,8 +128,12 @@ fun Pdf360App(
             val pages = runCatching { viewer.open(uri) }.getOrDefault(0)
             viewer.close()
 
-            val existing = store.loadBooks().find { it.uriString == uri.toString() }
+            val existing = store.loadBooks().find {
+                it.uriString == uri.toString() ||
+                    (it.displayName == name && size > 0L && it.fileSizeBytes == size)
+            }
             val book = existing?.copy(
+                uriString = uri.toString(),
                 pageCount = pages.coerceAtLeast(existing.pageCount),
                 fileSizeBytes = size.coerceAtLeast(existing.fileSizeBytes),
                 lastOpenedEpochMs = System.currentTimeMillis()
@@ -136,8 +196,8 @@ fun Pdf360App(
                 themeMode = themeMode,
                 onThemeModeChange = onThemeModeChange,
                 onPickPdf = { uri -> importAndOpenBook(uri, openSplitterDirectly = false) },
-                onOpenReader = { book -> addOrSelectTab(book) },
-                onOpenSplitter = { book -> currentScreen = Pdf360Screen.Splitter(book) },
+                onOpenReader = { book -> openBookSafely(book, openSplitter = false) },
+                onOpenSplitter = { book -> openBookSafely(book, openSplitter = true) },
                 onRemoveBook = { book ->
                     store.removeBook(book.id)
                     openTabs.removeAll { it.id == book.id }
@@ -165,7 +225,7 @@ fun Pdf360App(
                 store = store,
                 onSwitchTab = { tabBook ->
                     val fresh = store.loadBooks().find { it.id == tabBook.id } ?: tabBook
-                    addOrSelectTab(fresh)
+                    openBookSafely(fresh, openSplitter = false)
                 },
                 onCloseTab = { tabBook ->
                     openTabs.removeAll { it.id == tabBook.id }
@@ -181,7 +241,7 @@ fun Pdf360App(
                 onOpenSplitter = {
                     books = store.loadBooks()
                     val fresh = books.find { it.id == screen.book.id } ?: screen.book
-                    currentScreen = Pdf360Screen.Splitter(fresh)
+                    openBookSafely(fresh, openSplitter = true)
                 },
                 onOpenOrganizer = { currentPage ->
                     currentScreen = Pdf360Screen.Organizer(screen.book, currentPage)
@@ -204,7 +264,8 @@ fun Pdf360App(
                     val fresh = books.find { it.id == screen.book.id } ?: screen.book.copy(lastReadPage = pageZeroBased)
                     addOrSelectTab(fresh)
                 },
-                onOpenExports = { currentScreen = Pdf360Screen.Exports }
+                onOpenExports = { currentScreen = Pdf360Screen.Exports },
+                onRequestRelink = { relinkTarget = screen.book to true }
             )
         }
 
@@ -235,6 +296,28 @@ fun Pdf360App(
         }
     }
 
+    relinkTarget?.let { (book, _) ->
+        AlertDialog(
+            onDismissRequest = { relinkTarget = null },
+            title = { Text("Re-link PDF File") },
+            text = {
+                Text(
+                    "Android expired temporary access to \"${book.shortBookName}\" (common when opened from Files or WhatsApp). Select the file once to grant permanent access—your page progress and notes are preserved."
+                )
+            },
+            confirmButton = {
+                Button(onClick = { relinkPicker.launch(arrayOf("application/pdf")) }) {
+                    Text("Select File")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { relinkTarget = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     lockedUri?.let { uri ->
         var password by remember { mutableStateOf("") }
         var isUnlocking by remember { mutableStateOf(false) }
@@ -244,7 +327,7 @@ fun Pdf360App(
             title = { Text("Password-Protected PDF") },
             text = {
                 Column {
-                    Text("Enter the password to unlock and open this PDF in PDF360.")
+                    Text("Enter the password to unlock and open this PDF.")
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = password,
@@ -296,14 +379,16 @@ fun Pdf360App(
 }
 
 private fun queryFileMeta(context: android.content.Context, uri: Uri): Pair<String, Long> {
-    var name = "Textbook.pdf"
+    var name = "Document.pdf"
     var size = 0L
-    context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-        if (cursor.moveToFirst()) {
-            if (nameIdx >= 0) name = cursor.getString(nameIdx) ?: name
-            if (sizeIdx >= 0) size = cursor.getLong(sizeIdx)
+    runCatching {
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (cursor.moveToFirst()) {
+                if (nameIdx >= 0) name = cursor.getString(nameIdx) ?: name
+                if (sizeIdx >= 0) size = cursor.getLong(sizeIdx)
+            }
         }
     }
     return name to size

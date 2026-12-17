@@ -17,13 +17,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import com.pdf360.app.data.BookIndexStore
 import com.pdf360.app.engine.PdfUtilityEngine
+import com.pdf360.app.engine.StorageManager
 import com.pdf360.app.model.ExportedFileItem
 import com.pdf360.app.model.formatFileSize
+import com.pdf360.app.worker.BackgroundSplitWorker
 import kotlinx.coroutines.launch
-import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -36,20 +38,39 @@ fun ExportQueueScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val utilityEngine = remember { PdfUtilityEngine(context) }
 
+    val workInfos by remember(context) {
+        WorkManager.getInstance(context).getWorkInfosForUniqueWorkFlow(BackgroundSplitWorker.UNIQUE_WORK_NAME)
+    }.collectAsState(initial = emptyList())
+    val activeWork = workInfos.firstOrNull()
+
     var exports by remember { mutableStateOf(store.loadExports()) }
     var isWorking by remember { mutableStateOf(false) }
     var lockTarget by remember { mutableStateOf<ExportedFileItem?>(null) }
 
+    // Auto-refresh list whenever a background split finishes
+    LaunchedEffect(activeWork?.state) {
+        if (activeWork?.state == WorkInfo.State.SUCCEEDED) {
+            exports = store.loadExports()
+        }
+    }
+
     fun sharePdf(item: ExportedFileItem) {
-        val file = File(item.filePath)
-        if (!file.exists()) return
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val uri = StorageManager.resolveExportUri(context, item) ?: return
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "application/pdf"
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(shareIntent, "Share ${item.fileName}"))
+    }
+
+    fun openPdf(item: ExportedFileItem) {
+        val uri = StorageManager.resolveExportUri(context, item) ?: return
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/pdf")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { context.startActivity(Intent.createChooser(viewIntent, "Open ${item.fileName}")) }
     }
 
     Scaffold(
@@ -61,7 +82,7 @@ fun ExportQueueScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
-                title = { Text("Exported PDFs & Tools", fontWeight = FontWeight.SemiBold) },
+                title = { Text("Exports", fontWeight = FontWeight.SemiBold) },
                 actions = {
                     IconButton(onClick = { exports = store.loadExports() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh")
@@ -71,13 +92,24 @@ fun ExportQueueScreen(
         }
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+            if (activeWork != null && (activeWork.state == WorkInfo.State.RUNNING || activeWork.state == WorkInfo.State.ENQUEUED || activeWork.state == WorkInfo.State.FAILED)) {
+                Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    SplitStatusBanner(
+                        workInfo = activeWork,
+                        onCancel = {
+                            WorkManager.getInstance(context).cancelUniqueWork(BackgroundSplitWorker.UNIQUE_WORK_NAME)
+                        },
+                        onOpenExports = { exports = store.loadExports() }
+                    )
+                }
+            }
             if (isWorking) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
             if (exports.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        "No exported PDFs yet. Split chapters, merge books, or scan photos and they will appear here.",
+                        "No exported PDFs yet.\nSaved files appear here and in Downloads/PDF360.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(24.dp)
@@ -109,42 +141,55 @@ fun ExportQueueScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                Text(
+                                    text = item.displayFolder,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
                                 Spacer(Modifier.height(8.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     FilledTonalButton(
+                                        onClick = { openPdf(item) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(Icons.Default.OpenInNew, null, Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Open", maxLines = 1, softWrap = false)
+                                    }
+                                    FilledTonalButton(
                                         onClick = { sharePdf(item) },
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                                     ) {
                                         Icon(Icons.Default.Share, null, Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("Share")
+                                        Text("Share", maxLines = 1, softWrap = false)
                                     }
                                     OutlinedButton(
                                         enabled = !isWorking,
                                         onClick = {
                                             isWorking = true
                                             scope.launch {
-                                                val compressed = utilityEngine.compressPdfFile(File(item.filePath))
-                                                store.recordExport(compressed)
-                                                exports = store.loadExports()
+                                                runCatching {
+                                                    val compressed = utilityEngine.compressPdfFile(item)
+                                                    store.recordExport(compressed)
+                                                    exports = store.loadExports()
+                                                    snackbarHostState.showSnackbar("Compressed: ${formatFileSize(compressed.sizeBytes)}")
+                                                }.onFailure {
+                                                    snackbarHostState.showSnackbar(it.message ?: "Compress failed")
+                                                }
                                                 isWorking = false
-                                                snackbarHostState.showSnackbar("Compressed: ${formatFileSize(compressed.sizeBytes)}")
                                             }
                                         },
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                                     ) {
-                                        Icon(Icons.Default.Compress, null, Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Shrink")
+                                        Text("Shrink", maxLines = 1, softWrap = false)
                                     }
                                     OutlinedButton(
                                         enabled = !isWorking,
                                         onClick = { lockTarget = item },
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                                     ) {
-                                        Icon(Icons.Default.Lock, null, Modifier.size(16.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Lock")
+                                        Text("Lock", maxLines = 1, softWrap = false)
                                     }
                                 }
                             }
@@ -174,14 +219,17 @@ fun ExportQueueScreen(
                     enabled = pwd.isNotEmpty() && !isWorking,
                     onClick = {
                         isWorking = true
-                        val file = File(target.filePath)
                         lockTarget = null
                         scope.launch {
-                            val locked = utilityEngine.lockPdfWithPassword(file, pwd)
-                            store.recordExport(locked)
-                            exports = store.loadExports()
+                            runCatching {
+                                val locked = utilityEngine.lockPdfWithPassword(target, pwd)
+                                store.recordExport(locked)
+                                exports = store.loadExports()
+                                snackbarHostState.showSnackbar("Locked PDF saved to Downloads/PDF360")
+                            }.onFailure {
+                                snackbarHostState.showSnackbar(it.message ?: "Lock failed")
+                            }
                             isWorking = false
-                            snackbarHostState.showSnackbar("Locked PDF saved: ${locked.fileName}")
                         }
                     }
                 ) { Text("Lock PDF") }

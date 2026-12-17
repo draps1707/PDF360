@@ -15,7 +15,6 @@ import android.print.PrintDocumentAdapter
 import android.print.PrintDocumentInfo
 import android.print.PrintManager
 import com.pdf360.app.model.ExportedFileItem
-import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
@@ -25,102 +24,100 @@ import com.tom_roush.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 
 /**
- * Phase 6 Complete Edition Utilities:
- * - Compress / Shrink heavy scanned PDFs
- * - Lock / Password-Protect any PDF file
+ * PDF Utilities:
+ * - Compress / Shrink heavy scanned PDFs (saved to Downloads/PDF360/Compressed_PDFs)
+ * - Lock / Password-Protect any PDF file (saved to Downloads/PDF360/Locked_PDFs)
  * - Direct Android PrintManager integration
  */
 class PdfUtilityEngine(private val context: Context) {
 
-    private val exportRoot: File
-        get() = File(context.getExternalFilesDir(null), "PDF360_Exports").apply { mkdirs() }
-
-    private fun diskMemorySetting(): MemoryUsageSetting {
-        val scratchDir = File(context.cacheDir, "pdf360_scratch").apply { mkdirs() }
-        return MemoryUsageSetting.setupTempFileOnly().setTempDir(scratchDir)
-    }
-
-    /**
-     * Locks an existing PDF file with a user password so it cannot be opened without the password.
-     */
     suspend fun lockPdfWithPassword(
-        sourceFile: File,
+        sourceItem: ExportedFileItem,
         password: String
     ): ExportedFileItem = withContext(Dispatchers.IO) {
-        val folder = File(exportRoot, "Locked_PDFs").apply { mkdirs() }
-        val base = sourceFile.nameWithoutExtension
-        val outFile = File(folder, "${base}_Locked.pdf")
+        val base = sourceItem.fileName.substringBeforeLast('.')
+        val tempFile = StorageManager.createTempWorkFile(context, "locked")
 
-        PDDocument.load(sourceFile, diskMemorySetting()).use { doc ->
-            val ap = AccessPermission()
-            val spp = StandardProtectionPolicy(password, password, ap).apply {
-                encryptionKeyLength = 128
-            }
-            doc.protect(spp)
-            doc.save(outFile)
-        }
-
-        ExportedFileItem(
-            fileName = outFile.name,
-            filePath = outFile.absolutePath,
-            sizeBytes = outFile.length(),
-            pageRangeLabel = "Password-Protected"
-        )
-    }
-
-    /**
-     * Compresses a PDF by re-encoding pages cleanly at compact JPEG quality (great for heavy scans).
-     */
-    suspend fun compressPdfFile(
-        sourceFile: File,
-        jpegQuality: Float = 0.62f,
-        maxWidthPx: Int = 1100
-    ): ExportedFileItem = withContext(Dispatchers.IO) {
-        val folder = File(exportRoot, "Compressed_PDFs").apply { mkdirs() }
-        val base = sourceFile.nameWithoutExtension
-        val outFile = File(folder, "${base}_Compressed.pdf")
-
-        ParcelFileDescriptor.open(sourceFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-            PdfRenderer(pfd).use { renderer ->
-                PDDocument(diskMemorySetting()).use { outDoc ->
-                    for (i in 0 until renderer.pageCount) {
-                        renderer.openPage(i).use { rPage ->
-                            val aspect = rPage.height.toFloat() / rPage.width.coerceAtLeast(1).toFloat()
-                            val w = maxWidthPx.coerceIn(600, 1400)
-                            val h = (w * aspect).toInt().coerceIn(600, 2200)
-                            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                            Canvas(bmp).drawColor(Color.WHITE)
-                            rPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-
-                            val pdPage = PDPage(PDRectangle(rPage.width.toFloat(), rPage.height.toFloat()))
-                            outDoc.addPage(pdPage)
-                            val pdImg = JPEGFactory.createFromImage(outDoc, bmp, jpegQuality)
-                            PDPageContentStream(outDoc, pdPage).use { cs ->
-                                cs.drawImage(pdImg, 0f, 0f, pdPage.mediaBox.width, pdPage.mediaBox.height)
-                            }
-                            bmp.recycle()
-                        }
+        StorageManager.withScratchDir(context) { memSetting ->
+            val stream = StorageManager.openExportInputStream(context, sourceItem)
+                ?: throw IOException("Could not open source PDF")
+            stream.use { input ->
+                PDDocument.load(input, memSetting).use { doc ->
+                    val ap = AccessPermission()
+                    val spp = StandardProtectionPolicy(password, password, ap).apply {
+                        encryptionKeyLength = 128
                     }
-                    outDoc.save(outFile)
+                    doc.protect(spp)
+                    doc.save(tempFile)
                 }
             }
         }
 
+        val saved = StorageManager.savePdfToPublicDownloads(context, tempFile, "Locked_PDFs", "${base}_Locked.pdf")
         ExportedFileItem(
-            fileName = outFile.name,
-            filePath = outFile.absolutePath,
-            sizeBytes = outFile.length(),
+            fileName = saved.fileName,
+            filePath = saved.filePath,
+            contentUri = saved.contentUri,
+            displayFolder = saved.displayFolder,
+            sizeBytes = saved.sizeBytes,
+            pageRangeLabel = "Password-Protected"
+        )
+    }
+
+    suspend fun compressPdfFile(
+        sourceItem: ExportedFileItem,
+        jpegQuality: Float = 0.62f,
+        maxWidthPx: Int = 1100
+    ): ExportedFileItem = withContext(Dispatchers.IO) {
+        val base = sourceItem.fileName.substringBeforeLast('.')
+        val tempFile = StorageManager.createTempWorkFile(context, "compressed")
+
+        val pfd = StorageManager.openExportPfd(context, sourceItem)
+            ?: throw IOException("Could not open source PDF")
+
+        StorageManager.withScratchDir(context) { memSetting ->
+            pfd.use { fd ->
+                PdfRenderer(fd).use { renderer ->
+                    PDDocument(memSetting).use { outDoc ->
+                        for (i in 0 until renderer.pageCount) {
+                            renderer.openPage(i).use { rPage ->
+                                val aspect = rPage.height.toFloat() / rPage.width.coerceAtLeast(1).toFloat()
+                                val w = maxWidthPx.coerceIn(600, 1400)
+                                val h = (w * aspect).toInt().coerceIn(600, 2200)
+                                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                Canvas(bmp).drawColor(Color.WHITE)
+                                rPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+
+                                val pdPage = PDPage(PDRectangle(rPage.width.toFloat(), rPage.height.toFloat()))
+                                outDoc.addPage(pdPage)
+                                val pdImg = JPEGFactory.createFromImage(outDoc, bmp, jpegQuality)
+                                PDPageContentStream(outDoc, pdPage).use { cs ->
+                                    cs.drawImage(pdImg, 0f, 0f, pdPage.mediaBox.width, pdPage.mediaBox.height)
+                                }
+                                bmp.recycle()
+                            }
+                        }
+                        outDoc.save(tempFile)
+                    }
+                }
+            }
+        }
+
+        val saved = StorageManager.savePdfToPublicDownloads(context, tempFile, "Compressed_PDFs", "${base}_Compressed.pdf")
+        ExportedFileItem(
+            fileName = saved.fileName,
+            filePath = saved.filePath,
+            contentUri = saved.contentUri,
+            displayFolder = saved.displayFolder,
+            sizeBytes = saved.sizeBytes,
             pageRangeLabel = "Compressed (${(jpegQuality * 100).toInt()}%)"
         )
     }
 
-    /**
-     * Launches Android's native Print dialog directly from the source PDF Uri.
-     */
     fun printPdf(uri: Uri, jobTitle: String) {
         val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager ?: return
         val adapter = object : PrintDocumentAdapter() {

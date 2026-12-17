@@ -3,15 +3,15 @@ package com.pdf360.app.model
 import java.util.UUID
 
 enum class AppThemeMode(val label: String) {
-    DEEP_AMOLED("Deep AMOLED"),
+    DEEP_AMOLED("AMOLED"),
     WARM_PAPER("Warm Paper"),
-    AUTO("Auto Day/Night")
+    AUTO("Auto")
 }
 
 enum class ReaderColorMode(val label: String) {
     ORIGINAL("Original"),
     WARM_PAPER("Warm Paper"),
-    SMART_AMOLED("Smart AMOLED")
+    SMART_AMOLED("AMOLED")
 }
 
 enum class ColumnSnapMode(val label: String) {
@@ -22,6 +22,7 @@ enum class ColumnSnapMode(val label: String) {
 
 enum class SplitMode(val label: String) {
     BOOKMARKS("Chapters"),
+    N_PARTS("N Parts"),
     CUSTOM_RANGES("Ranges"),
     EVERY_X_PAGES("Every X"),
     MAX_MB("Max MB"),
@@ -102,7 +103,9 @@ data class SplitNamingConfig(
 data class ExportedFileItem(
     val id: String = UUID.randomUUID().toString(),
     val fileName: String,
-    val filePath: String,
+    val filePath: String = "",
+    val contentUri: String = "",
+    val displayFolder: String = "Downloads/PDF360",
     val sizeBytes: Long,
     val pageRangeLabel: String,
     val createdAtMs: Long = System.currentTimeMillis()
@@ -161,7 +164,7 @@ data class BookAnnotations(
 )
 
 fun formatFileSize(bytes: Long): String {
-    if (bytes <= 0L) return "Unknown size"
+    if (bytes <= 0L) return "0 B"
     val kb = 1024.0
     val mb = kb * 1024.0
     val gb = mb * 1024.0

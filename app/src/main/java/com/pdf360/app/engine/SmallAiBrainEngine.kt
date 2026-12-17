@@ -43,7 +43,8 @@ data class AiTocScanResult(
 class SmallAiBrainEngine(private val context: Context) {
 
     private fun diskMemorySetting(): MemoryUsageSetting {
-        val scratchDir = File(context.cacheDir, "pdf360_scratch").apply { mkdirs() }
+        StorageManager.clearAllScratchCache(context)
+        val scratchDir = File(context.cacheDir, StorageManager.SCRATCH_ROOT_NAME).apply { mkdirs() }
         return MemoryUsageSetting.setupTempFileOnly().setTempDir(scratchDir)
     }
 

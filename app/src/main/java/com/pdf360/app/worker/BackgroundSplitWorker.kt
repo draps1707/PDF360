@@ -12,10 +12,12 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.pdf360.app.Pdf360Application
 import com.pdf360.app.data.BookIndexStore
+import com.pdf360.app.engine.StorageManager
 import com.pdf360.app.engine.StreamingSplitterEngine
 import com.pdf360.app.model.ChapterNode
 import com.pdf360.app.model.SplitNamingConfig
 import org.json.JSONArray
+import java.io.File
 
 class BackgroundSplitWorker(
     appContext: Context,
@@ -23,8 +25,10 @@ class BackgroundSplitWorker(
 ) : CoroutineWorker(appContext, params) {
 
     companion object {
+        const val UNIQUE_WORK_NAME = "pdf360_active_split"
+
         const val KEY_URI = "source_uri"
-        const val KEY_CHAPTERS_JSON = "chapters_json"
+        const val KEY_JOB_FILE_PATH = "job_file_path"
         const val KEY_SHORT_BOOK_NAME = "short_book_name"
         const val KEY_USE_PRINTED_PAGES = "use_printed_pages"
         const val KEY_PRINTED_OFFSET = "printed_offset"
@@ -34,21 +38,40 @@ class BackgroundSplitWorker(
         const val PROGRESS_DONE = "progress_done"
         const val PROGRESS_TOTAL = "progress_total"
         const val PROGRESS_LABEL = "progress_label"
+        const val OUTPUT_COUNT = "output_count"
+        const val OUTPUT_FOLDER = "output_folder"
     }
 
     override suspend fun doWork(): Result {
-        val uriString = inputData.getString(KEY_URI) ?: return Result.failure()
-        val chaptersJson = inputData.getString(KEY_CHAPTERS_JSON) ?: return Result.failure()
+        val uriString = inputData.getString(KEY_URI)
+            ?: return Result.failure(workDataOf(PROGRESS_LABEL to "Missing source PDF URI"))
+        val jobFilePath = inputData.getString(KEY_JOB_FILE_PATH)
+            ?: return Result.failure(workDataOf(PROGRESS_LABEL to "Missing split job file"))
         val shortBookName = inputData.getString(KEY_SHORT_BOOK_NAME) ?: "Book"
         val usePrinted = inputData.getBoolean(KEY_USE_PRINTED_PAGES, false)
         val offset = inputData.getInt(KEY_PRINTED_OFFSET, 0)
         val includePrefix = inputData.getBoolean(KEY_INCLUDE_ORDER_PREFIX, false)
         val mergeSingle = inputData.getBoolean(KEY_MERGE_SINGLE, false)
 
-        val chapters = parseChapters(chaptersJson)
-        if (chapters.isEmpty()) return Result.failure()
+        val jobFile = File(jobFilePath)
+        val chapters = runCatching { parseChapters(jobFile.readText()) }.getOrDefault(emptyList())
+        if (chapters.isEmpty()) {
+            runCatching { jobFile.delete() }
+            return Result.failure(workDataOf(PROGRESS_LABEL to "No chapters selected to split"))
+        }
 
-        setForeground(createForegroundInfo(0, chapters.size, "Starting PDF360 split..."))
+        // Sweep any old scratch cache before starting
+        StorageManager.clearAllScratchCache(applicationContext)
+
+        // Wrap foreground promotion in runCatching so denied notification permission never kills splitting
+        runCatching { setForeground(createForegroundInfo(0, chapters.size, "Starting split...")) }
+        setProgressAsync(
+            workDataOf(
+                PROGRESS_DONE to 0,
+                PROGRESS_TOTAL to chapters.size,
+                PROGRESS_LABEL to "Starting split..."
+            )
+        )
 
         val engine = StreamingSplitterEngine(applicationContext)
         val store = BookIndexStore(applicationContext)
@@ -59,12 +82,13 @@ class BackgroundSplitWorker(
             includeOrderPrefix = includePrefix
         )
 
-        return runCatching {
-            val exported = engine.extractChapters(
+        return try {
+            val exported = engine.extractChaptersCancellable(
                 sourceUri = Uri.parse(uriString),
                 chapters = chapters,
                 config = config,
-                mergeIntoSingleFile = mergeSingle
+                mergeIntoSingleFile = mergeSingle,
+                shouldCancel = { isStopped }
             ) { done, total, currentTitle ->
                 setProgressAsync(
                     workDataOf(
@@ -73,19 +97,26 @@ class BackgroundSplitWorker(
                         PROGRESS_LABEL to currentTitle
                     )
                 )
-                setForegroundAsync(createForegroundInfo(done, total, currentTitle))
+                runCatching { setForegroundAsync(createForegroundInfo(done, total, currentTitle)) }
             }
 
             exported.forEach { store.recordExport(it) }
+            val folder = exported.firstOrNull()?.displayFolder ?: "Downloads/PDF360"
             Result.success(
                 workDataOf(
                     PROGRESS_DONE to chapters.size,
                     PROGRESS_TOTAL to chapters.size,
-                    PROGRESS_LABEL to "Saved ${exported.size} file(s)"
+                    OUTPUT_COUNT to exported.size,
+                    OUTPUT_FOLDER to folder,
+                    PROGRESS_LABEL to "Saved ${exported.size} file(s) to $folder"
                 )
             )
-        }.getOrElse {
-            Result.failure(workDataOf(PROGRESS_LABEL to (it.message ?: "Split failed")))
+        } catch (e: Exception) {
+            val msg = e.message?.take(140) ?: "Split failed. Please re-link the file and try again."
+            Result.failure(workDataOf(PROGRESS_LABEL to msg))
+        } finally {
+            runCatching { jobFile.delete() }
+            StorageManager.clearAllScratchCache(applicationContext)
         }
     }
 
