@@ -1,6 +1,7 @@
 package com.pdf360.app.ui.screens
 
 import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -31,7 +32,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun ExportQueueScreen(
     store: BookIndexStore,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onOpenInReader: (Uri) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -46,8 +48,8 @@ fun ExportQueueScreen(
     var exports by remember { mutableStateOf(store.loadExports()) }
     var isWorking by remember { mutableStateOf(false) }
     var lockTarget by remember { mutableStateOf<ExportedFileItem?>(null) }
+    var deleteTarget by remember { mutableStateOf<ExportedFileItem?>(null) }
 
-    // Auto-refresh list whenever a background split finishes
     LaunchedEffect(activeWork?.state) {
         if (activeWork?.state == WorkInfo.State.SUCCEEDED) {
             exports = store.loadExports()
@@ -64,13 +66,9 @@ fun ExportQueueScreen(
         context.startActivity(Intent.createChooser(shareIntent, "Share ${item.fileName}"))
     }
 
-    fun openPdf(item: ExportedFileItem) {
+    fun openPdfInApp(item: ExportedFileItem) {
         val uri = StorageManager.resolveExportUri(context, item) ?: return
-        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/pdf")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        runCatching { context.startActivity(Intent.createChooser(viewIntent, "Open ${item.fileName}")) }
+        onOpenInReader(uri)
     }
 
     Scaffold(
@@ -128,31 +126,46 @@ fun ExportQueueScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(modifier = Modifier.padding(14.dp)) {
-                                Text(
-                                    text = item.fileName,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(Modifier.height(3.dp))
-                                Text(
-                                    text = "${item.pageRangeLabel}  •  ${formatFileSize(item.sizeBytes)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = item.displayFolder,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
+                                Row(verticalAlignment = Alignment.Top) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = item.fileName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(Modifier.height(3.dp))
+                                        Text(
+                                            text = "${item.pageRangeLabel}  •  ${formatFileSize(item.sizeBytes)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            text = item.displayFolder,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { deleteTarget = item },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.DeleteOutline,
+                                            contentDescription = "Delete",
+                                            modifier = Modifier.size(18.dp),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
                                 Spacer(Modifier.height(8.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     FilledTonalButton(
-                                        onClick = { openPdf(item) },
+                                        onClick = { openPdfInApp(item) },
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                                     ) {
-                                        Icon(Icons.Default.OpenInNew, null, Modifier.size(16.dp))
+                                        Icon(Icons.Default.ChromeReaderMode, null, Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
                                         Text("Open", maxLines = 1, softWrap = false)
                                     }
@@ -198,6 +211,26 @@ fun ExportQueueScreen(
                 }
             }
         }
+    }
+
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("Delete Exported PDF?") },
+            text = { Text("This will delete \"${target.fileName}\" from ${target.displayFolder}.") },
+            confirmButton = {
+                Button(onClick = {
+                    StorageManager.deleteExport(context, target)
+                    store.removeExport(target.id)
+                    exports = store.loadExports()
+                    deleteTarget = null
+                    scope.launch { snackbarHostState.showSnackbar("Deleted ${target.fileName}") }
+                }) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) { Text("Cancel") }
+            }
+        )
     }
 
     lockTarget?.let { target ->

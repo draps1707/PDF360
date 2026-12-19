@@ -24,24 +24,30 @@ import com.pdf360.app.model.AppThemeMode
 import com.pdf360.app.model.BookItem
 import com.pdf360.app.model.formatFileSize
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LibraryScreen(
     books: List<BookItem>,
     themeMode: AppThemeMode,
+    isConvertingPhotos: Boolean = false,
     onThemeModeChange: (AppThemeMode) -> Unit,
     onPickPdf: (Uri) -> Unit,
     onOpenReader: (BookItem) -> Unit,
     onOpenSplitter: (BookItem) -> Unit,
     onRemoveBook: (BookItem) -> Unit,
     onOpenMultiBookMerge: () -> Unit,
-    onPickPhotosToPdf: (List<Uri>) -> Unit,
+    onPickPhotosToPdf: (List<Uri>, String) -> Unit,
     onOpenExports: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    var pendingPhotoUris by remember { mutableStateOf<List<Uri>?>(null) }
 
     val pdfPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -52,7 +58,7 @@ fun LibraryScreen(
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        if (uris.isNotEmpty()) onPickPhotosToPdf(uris)
+        if (uris.isNotEmpty()) pendingPhotoUris = uris
     }
 
     var shelfSearch by remember { mutableStateOf("") }
@@ -82,23 +88,6 @@ fun LibraryScreen(
                     IconButton(onClick = onOpenExports) {
                         Icon(Icons.Default.FolderCopy, contentDescription = "Exports")
                     }
-                    IconButton(onClick = {
-                        val next = when (themeMode) {
-                            AppThemeMode.AUTO -> AppThemeMode.DEEP_AMOLED
-                            AppThemeMode.DEEP_AMOLED -> AppThemeMode.WARM_PAPER
-                            AppThemeMode.WARM_PAPER -> AppThemeMode.AUTO
-                        }
-                        onThemeModeChange(next)
-                    }) {
-                        Icon(
-                            imageVector = when (themeMode) {
-                                AppThemeMode.DEEP_AMOLED -> Icons.Default.DarkMode
-                                AppThemeMode.WARM_PAPER -> Icons.Default.LightMode
-                                AppThemeMode.AUTO -> Icons.Default.BrightnessAuto
-                            },
-                            contentDescription = "Theme"
-                        )
-                    }
                 }
             )
         },
@@ -116,6 +105,10 @@ fun LibraryScreen(
                 .padding(padding)
                 .padding(horizontal = 16.dp)
         ) {
+            if (isConvertingPhotos) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp))
+            }
+
             // Single-line scrollable theme strip
             Row(
                 modifier = Modifier
@@ -157,13 +150,14 @@ fun LibraryScreen(
                     Text("Merge", maxLines = 1, softWrap = false)
                 }
                 FilledTonalButton(
+                    enabled = !isConvertingPhotos,
                     onClick = { photoPicker.launch(arrayOf("image/*")) },
                     modifier = Modifier.weight(1f),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     Icon(Icons.Default.PhotoLibrary, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Photos → PDF", maxLines = 1, softWrap = false)
+                    Text(if (isConvertingPhotos) "Creating..." else "Photos → PDF", maxLines = 1, softWrap = false)
                 }
             }
 
@@ -215,6 +209,36 @@ fun LibraryScreen(
                 }
             }
         }
+    }
+
+    pendingPhotoUris?.let { uris ->
+        val defaultStamp = remember(uris) {
+            "Photo_Notes_" + SimpleDateFormat("ddMMM_HHmm", Locale.US).format(Date())
+        }
+        var pdfName by remember(uris) { mutableStateOf(defaultStamp) }
+        AlertDialog(
+            onDismissRequest = { pendingPhotoUris = null },
+            title = { Text("Save ${uris.size} Photo(s) as PDF") },
+            text = {
+                OutlinedTextField(
+                    value = pdfName,
+                    onValueChange = { pdfName = it },
+                    label = { Text("PDF filename") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val chosenName = pdfName.trim().ifBlank { defaultStamp }
+                    pendingPhotoUris = null
+                    onPickPhotosToPdf(uris, chosenName)
+                }) { Text("Create PDF") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPhotoUris = null }) { Text("Cancel") }
+            }
+        )
     }
 
     if (showCacheDialog) {

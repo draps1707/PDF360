@@ -3,6 +3,7 @@ package com.pdf360.app.ui
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -55,13 +56,13 @@ fun Pdf360App(
 
     var books by remember { mutableStateOf(store.loadBooks()) }
     var currentScreen by remember { mutableStateOf<Pdf360Screen>(Pdf360Screen.Library) }
+    var isConvertingPhotos by remember { mutableStateOf(false) }
 
     val openTabs = remember { mutableStateListOf<BookItem>() }
     var lockedUri by remember { mutableStateOf<Uri?>(null) }
     var lockedError by remember { mutableStateOf<String?>(null) }
 
-    // Re-link flow when a book opened from Files/WhatsApp has an expired temporary URI permission
-    var relinkTarget by remember { mutableStateOf<Pair<BookItem, Boolean>?>(null) } // (book, openSplitterAfter)
+    var relinkTarget by remember { mutableStateOf<Pair<BookItem, Boolean>?>(null) }
 
     val relinkPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -88,7 +89,6 @@ fun Pdf360App(
         }
     }
 
-    // System Back navigation: never exit the app from sub-screens
     BackHandler(enabled = currentScreen !is Pdf360Screen.Library) {
         when (val s = currentScreen) {
             is Pdf360Screen.Organizer -> currentScreen = Pdf360Screen.Reader(s.book)
@@ -194,6 +194,7 @@ fun Pdf360App(
             LibraryScreen(
                 books = books,
                 themeMode = themeMode,
+                isConvertingPhotos = isConvertingPhotos,
                 onThemeModeChange = onThemeModeChange,
                 onPickPdf = { uri -> importAndOpenBook(uri, openSplitterDirectly = false) },
                 onOpenReader = { book -> openBookSafely(book, openSplitter = false) },
@@ -204,14 +205,19 @@ fun Pdf360App(
                     books = store.loadBooks()
                 },
                 onOpenMultiBookMerge = { currentScreen = Pdf360Screen.MultiBookMerge },
-                onPickPhotosToPdf = { uris ->
+                onPickPhotosToPdf = { uris, title ->
+                    isConvertingPhotos = true
                     scope.launch {
-                        val exported = StreamingSplitterEngine(context).createPdfFromImages(
-                            uris,
-                            "Photo_Notes_${System.currentTimeMillis() / 1000}"
-                        )
-                        store.recordExport(exported)
-                        currentScreen = Pdf360Screen.Exports
+                        runCatching {
+                            val exported = StreamingSplitterEngine(context).createPdfFromImages(uris, title)
+                            store.recordExport(exported)
+                        }.onSuccess {
+                            isConvertingPhotos = false
+                            currentScreen = Pdf360Screen.Exports
+                        }.onFailure { err ->
+                            isConvertingPhotos = false
+                            Toast.makeText(context, err.message ?: "Photo conversion failed", Toast.LENGTH_LONG).show()
+                        }
                     }
                 },
                 onOpenExports = { currentScreen = Pdf360Screen.Exports }
@@ -291,7 +297,8 @@ fun Pdf360App(
         is Pdf360Screen.Exports -> {
             ExportQueueScreen(
                 store = store,
-                onBack = { currentScreen = Pdf360Screen.Library }
+                onBack = { currentScreen = Pdf360Screen.Library },
+                onOpenInReader = { uri -> importAndOpenBook(uri, openSplitterDirectly = false) }
             )
         }
     }

@@ -75,10 +75,6 @@ object StorageManager {
         return total
     }
 
-    /**
-     * Copies a generated PDF from tempPdfFile into public Downloads/PDF360/<subFolder>/
-     * and deletes tempPdfFile immediately so zero duplicate bloat remains in app cache.
-     */
     fun savePdfToPublicDownloads(
         context: Context,
         tempPdfFile: File,
@@ -132,7 +128,6 @@ object StorageManager {
                 }
             }
 
-            // Fallback for Android 8-9 (API 26-28)
             @Suppress("DEPRECATION")
             val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             val targetDir = runCatching {
@@ -153,6 +148,18 @@ object StorageManager {
         } finally {
             runCatching { tempPdfFile.delete() }
         }
+    }
+
+    fun deleteExport(context: Context, item: ExportedFileItem): Boolean {
+        if (item.contentUri.isNotBlank()) {
+            return runCatching {
+                context.contentResolver.delete(Uri.parse(item.contentUri), null, null) > 0
+            }.getOrDefault(false)
+        }
+        if (item.filePath.isNotBlank()) {
+            return runCatching { File(item.filePath).delete() }.getOrDefault(false)
+        }
+        return false
     }
 
     fun resolveExportUri(context: Context, item: ExportedFileItem): Uri? {

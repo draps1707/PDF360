@@ -31,11 +31,6 @@ import com.pdf360.app.model.BookItem
 import kotlinx.coroutines.launch
 import java.util.UUID
 
-/**
- * Phase 3 Visual Page Organizer:
- * Shows a fast windowed thumbnail grid (up to 40 pages around your current reading spot
- * so even 10,000-page books stay instant!) with Reorder, Rotate, Delete & Insert Blank Note Page.
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PageOrganizerScreen(
@@ -52,7 +47,9 @@ fun PageOrganizerScreen(
     val viewer = remember(book.uriString) { StreamingViewerEngine(context) }
     val exportEngine = remember { StudyExportEngine(context) }
 
-    val windowStart = (startAroundPageZeroBased - 5).coerceAtLeast(0)
+    var windowStart by remember(book.id, startAroundPageZeroBased) {
+        mutableIntStateOf((startAroundPageZeroBased - 5).coerceAtLeast(0))
+    }
     val windowEnd = (windowStart + 39).coerceAtMost((book.pageCount - 1).coerceAtLeast(0))
 
     val pageSpecs = remember(book.id, windowStart, windowEnd) {
@@ -84,7 +81,7 @@ fun PageOrganizerScreen(
                     Column {
                         Text("Page Organizer", fontWeight = FontWeight.SemiBold)
                         Text(
-                            "Pages ${windowStart + 1}–${windowEnd + 1} (${pageSpecs.size} items)",
+                            "Pages ${windowStart + 1}–${windowEnd + 1} of ${book.pageCount}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -112,60 +109,99 @@ fun PageOrganizerScreen(
                     onClick = {
                         isSaving = true
                         scope.launch {
-                            val item = exportEngine.exportOrganizedPages(
-                                sourceUri = Uri.parse(book.uriString),
-                                shortBookName = book.shortBookName,
-                                pageSpecs = pageSpecs.toList()
-                            )
-                            store.recordExport(item)
-                            isSaving = false
-                            snackbarHostState.showSnackbar("Saved: ${item.fileName}")
-                            onExported()
+                            runCatching {
+                                val item = exportEngine.exportOrganizedPages(
+                                    sourceUri = Uri.parse(book.uriString),
+                                    shortBookName = book.shortBookName,
+                                    pageSpecs = pageSpecs.toList()
+                                )
+                                store.recordExport(item)
+                                item
+                            }.onSuccess {
+                                isSaving = false
+                                onExported()
+                            }.onFailure { err ->
+                                isSaving = false
+                                snackbarHostState.showSnackbar(err.message ?: "Could not save organized PDF.")
+                            }
                         }
                     },
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(16.dp)
                 ) {
-                    Text(if (isSaving) "Saving Organized PDF..." else "Save Organized PDF (${pageSpecs.size} pages)")
+                    Text(
+                        if (isSaving) "Saving..." else "Save Organized PDF (${pageSpecs.size} pages)",
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         }
     ) { padding ->
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
-            contentPadding = PaddingValues(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
         ) {
-            itemsIndexed(pageSpecs, key = { _, item -> item.id }) { index, spec ->
-                OrganizerTile(
-                    spec = spec,
-                    positionInGrid = index,
-                    totalInGrid = pageSpecs.size,
-                    viewer = viewer,
-                    onMoveLeft = {
-                        if (index > 0) {
-                            val removed = pageSpecs.removeAt(index)
-                            pageSpecs.add(index - 1, removed)
+            if (book.pageCount > 40) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        enabled = windowStart > 0,
+                        onClick = { windowStart = (windowStart - 40).coerceAtLeast(0) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) { Text("Prev 40", maxLines = 1, softWrap = false) }
+                    Text(
+                        "p.${windowStart + 1}–${windowEnd + 1}",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    OutlinedButton(
+                        enabled = windowStart + 40 < book.pageCount,
+                        onClick = { windowStart = (windowStart + 40).coerceAtMost((book.pageCount - 1).coerceAtLeast(0)) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) { Text("Next 40", maxLines = 1, softWrap = false) }
+                }
+            }
+
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(2),
+                contentPadding = PaddingValues(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                itemsIndexed(pageSpecs, key = { _, item -> item.id }) { index, spec ->
+                    OrganizerTile(
+                        spec = spec,
+                        positionInGrid = index,
+                        totalInGrid = pageSpecs.size,
+                        viewer = viewer,
+                        onMoveLeft = {
+                            if (index > 0) {
+                                val removed = pageSpecs.removeAt(index)
+                                pageSpecs.add(index - 1, removed)
+                            }
+                        },
+                        onMoveRight = {
+                            if (index < pageSpecs.lastIndex) {
+                                val removed = pageSpecs.removeAt(index)
+                                pageSpecs.add(index + 1, removed)
+                            }
+                        },
+                        onRotate = {
+                            pageSpecs[index] = spec.copy(extraRotationDeg = (spec.extraRotationDeg + 90) % 360)
+                        },
+                        onDelete = {
+                            if (pageSpecs.size > 1) pageSpecs.removeAt(index)
                         }
-                    },
-                    onMoveRight = {
-                        if (index < pageSpecs.lastIndex) {
-                            val removed = pageSpecs.removeAt(index)
-                            pageSpecs.add(index + 1, removed)
-                        }
-                    },
-                    onRotate = {
-                        pageSpecs[index] = spec.copy(extraRotationDeg = (spec.extraRotationDeg + 90) % 360)
-                    },
-                    onDelete = {
-                        if (pageSpecs.size > 1) pageSpecs.removeAt(index)
-                    }
-                )
+                    )
+                }
             }
         }
     }

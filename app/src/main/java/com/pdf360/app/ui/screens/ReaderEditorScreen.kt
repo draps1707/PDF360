@@ -12,6 +12,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -418,8 +422,22 @@ fun ReaderEditorScreen(
                         ) {
                             AssistChip(
                                 onClick = { openSelectAndCopyForCurrentPage() },
-                                label = { Text("Select Text") },
+                                label = { Text("Select Text", maxLines = 1, softWrap = false) },
                                 leadingIcon = { Icon(Icons.Default.ContentCopy, null, Modifier.size(16.dp)) }
+                            )
+                            AssistChip(
+                                onClick = {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "application/pdf"
+                                        putExtra(Intent.EXTRA_STREAM, Uri.parse(book.uriString))
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(shareIntent, "Share ${book.shortBookName}"))
+                                    }
+                                },
+                                label = { Text("Share", maxLines = 1, softWrap = false) },
+                                leadingIcon = { Icon(Icons.Default.Share, null, Modifier.size(16.dp)) }
                             )
                             FilterChip(
                                 selected = cropMargins,
@@ -931,13 +949,19 @@ fun ReaderEditorScreen(
                     enabled = stickyNotes.isNotEmpty() || highlights.isNotEmpty(),
                     onClick = {
                         scope.launch {
-                            val exported = studyExportEngine.exportRevisionSummaryPdf(
-                                book = book,
-                                annotations = BookAnnotations(highlights.toList(), inkStrokes.toList(), stickyNotes.toList(), textBoxes.toList(), signatures.toList(), bookmarkedPages.toList())
-                            )
-                            store.recordExport(exported)
-                            showRevisionSheet = false
-                            snackbarHostState.showSnackbar("Saved Revision Summary: ${exported.fileName}")
+                            runCatching {
+                                val exported = studyExportEngine.exportRevisionSummaryPdf(
+                                    book = book,
+                                    annotations = BookAnnotations(highlights.toList(), inkStrokes.toList(), stickyNotes.toList(), textBoxes.toList(), signatures.toList(), bookmarkedPages.toList())
+                                )
+                                store.recordExport(exported)
+                                exported
+                            }.onSuccess { exported ->
+                                showRevisionSheet = false
+                                snackbarHostState.showSnackbar("Saved: ${exported.fileName}")
+                            }.onFailure { err ->
+                                snackbarHostState.showSnackbar(err.message ?: "Export failed")
+                            }
                         }
                     }
                 ) { Text("Export Summary PDF") }
@@ -1352,6 +1376,32 @@ private fun PdfPageView(
                                         },
                                         onLongPress = { onLongPressSelectText() }
                                     )
+                                }
+                                .pointerInput(pageIndex, zoomScale, panOffset) {
+                                    awaitEachGesture {
+                                        awaitFirstDown(requireUnconsumed = false)
+                                        var currentScale = zoomScale
+                                        var currentPan = panOffset
+                                        do {
+                                            val event = awaitPointerEvent()
+                                            val pressedCount = event.changes.count { it.pressed }
+                                            if (pressedCount >= 2) {
+                                                val zoomFactor = event.calculateZoom()
+                                                val panDelta = event.calculatePan()
+                                                val newScale = (currentScale * zoomFactor).coerceIn(1f, 4f)
+                                                val maxX = size.width * (newScale - 1f) / 2f
+                                                val maxY = size.height * (newScale - 1f) / 2f
+                                                val newPan = if (newScale <= 1.02f) Offset.Zero else Offset(
+                                                    (currentPan.x + panDelta.x).coerceIn(-maxX, maxX),
+                                                    (currentPan.y + panDelta.y).coerceIn(-maxY, maxY)
+                                                )
+                                                currentScale = newScale
+                                                currentPan = newPan
+                                                onZoomChange(newScale, newPan)
+                                                event.changes.forEach { it.consume() }
+                                            }
+                                        } while (event.changes.any { it.pressed })
+                                    }
                                 }
                                 .let { m ->
                                     if (zoomScale > 1.05f) {

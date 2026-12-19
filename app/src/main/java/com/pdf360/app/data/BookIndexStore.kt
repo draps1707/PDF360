@@ -9,10 +9,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-/**
- * Lightweight JSON persistence for the Bookshelf, last-read page,
- * cached chapter maps, and exported split files history.
- */
 class BookIndexStore(private val context: Context) {
 
     private val storeDir = File(context.filesDir, "pdf360_index").apply { mkdirs() }
@@ -154,8 +150,17 @@ class BookIndexStore(private val context: Context) {
             (item.contentUri.isNotBlank() && it.contentUri == item.contentUri) ||
                 (item.filePath.isNotBlank() && it.filePath == item.filePath)
         }
+        writeExports(updated.take(300))
+    }
+
+    fun removeExport(exportId: String) {
+        val remaining = loadExports().filterNot { it.id == exportId }
+        writeExports(remaining)
+    }
+
+    private fun writeExports(list: List<ExportedFileItem>) {
         val arr = JSONArray()
-        updated.take(300).forEach { e ->
+        list.forEach { e ->
             arr.put(JSONObject().apply {
                 put("id", e.id)
                 put("fileName", e.fileName)
