@@ -12,12 +12,20 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+
+data class PageCropBounds(
+    val leftFrac: Float = 0f,
+    val topFrac: Float = 0f,
+    val widthFrac: Float = 1f,
+    val heightFrac: Float = 1f
+)
 
 /**
  * 120 Hz high-performance viewer engine built for 4 GB - 10 GB / 10,000+ page PDFs.
  * - Opens directly via 64-bit ParcelFileDescriptor (zero file copy into RAM)
- * - 8-page LRU cache + background prefetch of adjacent pages so 120 Hz scrolling never stutters
- * - Crisp region crop export for sharing tables/flowcharts straight to WhatsApp/Telegram
+ * - 8-page LRU cache + single-slot high-DPI zoom cache (sharp zoomed tables, zero RAM bloat)
+ * - Tracks exact crop bounds so on-page text selection and search highlights align pixel-perfectly
  */
 class StreamingViewerEngine(private val context: Context) {
 
@@ -26,9 +34,18 @@ class StreamingViewerEngine(private val context: Context) {
     private val renderMutex = Mutex()
 
     private val pageCache = object : LruCache<String, Bitmap>(8) {}
+    private var hiResCacheKey: String? = null
+    private var hiResBitmap: Bitmap? = null
+
+    private val cropBoundsMap = ConcurrentHashMap<Int, PageCropBounds>()
 
     val pageCount: Int
         get() = renderer?.pageCount ?: 0
+
+    fun getCropBounds(pageIndex: Int, cropMargins: Boolean): PageCropBounds {
+        if (!cropMargins) return PageCropBounds()
+        return cropBoundsMap[pageIndex] ?: PageCropBounds()
+    }
 
     suspend fun open(uri: Uri): Int = withContext(Dispatchers.IO) {
         renderMutex.withLock {
@@ -46,42 +63,69 @@ class StreamingViewerEngine(private val context: Context) {
         targetWidthPx: Int,
         cropMargins: Boolean
     ): Bitmap? = withContext(Dispatchers.IO) {
-        val cacheKey = "${pageIndex}_${targetWidthPx}_${cropMargins}"
-        pageCache.get(cacheKey)?.let { return@withContext it }
+        val clampedWidth = targetWidthPx.coerceIn(360, 2600)
+        val isHiRes = clampedWidth > 1800
+        val cacheKey = "${pageIndex}_${clampedWidth}_${cropMargins}"
+
+        if (isHiRes) {
+            if (hiResCacheKey == cacheKey && hiResBitmap != null) return@withContext hiResBitmap
+        } else {
+            pageCache.get(cacheKey)?.let { return@withContext it }
+        }
 
         renderMutex.withLock {
-            pageCache.get(cacheKey)?.let { return@withContext it }
+            if (isHiRes) {
+                if (hiResCacheKey == cacheKey && hiResBitmap != null) return@withContext hiResBitmap
+            } else {
+                pageCache.get(cacheKey)?.let { return@withContext it }
+            }
+
             val r = renderer ?: return@withContext null
             if (pageIndex < 0 || pageIndex >= r.pageCount) return@withContext null
 
             r.openPage(pageIndex).use { page ->
                 val aspect = page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()
-                val width = targetWidthPx.coerceIn(360, 1800)
-                val height = (width * aspect).toInt().coerceIn(360, 3200)
+                val width = clampedWidth
+                val height = (width * aspect).toInt().coerceIn(360, 4400)
 
                 val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                 Canvas(bitmap).drawColor(Color.WHITE)
                 page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 
-                val finalBitmap = if (cropMargins) cropWhiteMargins(bitmap) else bitmap
-                pageCache.put(cacheKey, finalBitmap)
+                val finalBitmap = if (cropMargins) {
+                    val (cropped, bounds) = cropWhiteMarginsWithBounds(bitmap)
+                    cropBoundsMap[pageIndex] = bounds
+                    cropped
+                } else {
+                    bitmap
+                }
+
+                if (isHiRes) {
+                    hiResCacheKey = cacheKey
+                    hiResBitmap = finalBitmap
+                } else {
+                    pageCache.put(cacheKey, finalBitmap)
+                }
                 finalBitmap
             }
         }
     }
 
-    /**
-     * Silently pre-renders upcoming pages off the UI thread so fast 120 Hz scrolling stays instant.
-     */
+    fun clearHiResCache() {
+        hiResCacheKey = null
+        hiResBitmap = null
+    }
+
     suspend fun prefetchAround(currentPageIndex: Int, targetWidthPx: Int, cropMargins: Boolean) {
         withContext(Dispatchers.IO) {
             val total = pageCount
+            val clampedWidth = targetWidthPx.coerceIn(360, 1800)
             val targets = listOf(currentPageIndex + 1, currentPageIndex + 2, currentPageIndex - 1)
             for (idx in targets) {
                 if (idx in 0 until total) {
-                    val key = "${idx}_${targetWidthPx}_${cropMargins}"
+                    val key = "${idx}_${clampedWidth}_${cropMargins}"
                     if (pageCache.get(key) == null) {
-                        runCatching { renderPage(idx, targetWidthPx, cropMargins) }
+                        runCatching { renderPage(idx, clampedWidth, cropMargins) }
                     }
                 }
             }
@@ -104,9 +148,6 @@ class StreamingViewerEngine(private val context: Context) {
         }
     }
 
-    /**
-     * Renders a razor-sharp high-resolution cropped PNG of a table/flowchart region on a page.
-     */
     suspend fun renderCrispRegionCrop(
         pageIndex: Int,
         leftFrac: Float,
@@ -136,7 +177,7 @@ class StreamingViewerEngine(private val context: Context) {
         }
     }
 
-    private fun cropWhiteMargins(source: Bitmap): Bitmap {
+    private fun cropWhiteMarginsWithBounds(source: Bitmap): Pair<Bitmap, PageCropBounds> {
         val w = source.width
         val h = source.height
         val step = 8
@@ -157,7 +198,7 @@ class StreamingViewerEngine(private val context: Context) {
             }
         }
 
-        if (minX >= maxX || minY >= maxY) return source
+        if (minX >= maxX || minY >= maxY) return source to PageCropBounds()
 
         val pad = (w * 0.025f).toInt()
         val cropLeft = (minX - pad).coerceAtLeast(0)
@@ -167,8 +208,15 @@ class StreamingViewerEngine(private val context: Context) {
         val cropW = cropRight - cropLeft
         val cropH = cropBottom - cropTop
 
-        if (cropW < w * 0.35f || cropH < h * 0.35f) return source
-        return Bitmap.createBitmap(source, cropLeft, cropTop, cropW, cropH)
+        if (cropW < w * 0.35f || cropH < h * 0.35f) return source to PageCropBounds()
+
+        val bounds = PageCropBounds(
+            leftFrac = cropLeft.toFloat() / w.toFloat(),
+            topFrac = cropTop.toFloat() / h.toFloat(),
+            widthFrac = cropW.toFloat() / w.toFloat(),
+            heightFrac = cropH.toFloat() / h.toFloat()
+        )
+        return Bitmap.createBitmap(source, cropLeft, cropTop, cropW, cropH) to bounds
     }
 
     fun close() {
@@ -177,6 +225,8 @@ class StreamingViewerEngine(private val context: Context) {
 
     private fun closeInternal() {
         pageCache.evictAll()
+        clearHiResCache()
+        cropBoundsMap.clear()
         runCatching { renderer?.close() }
         runCatching { pfd?.close() }
         renderer = null

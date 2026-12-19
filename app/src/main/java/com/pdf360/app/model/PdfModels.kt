@@ -59,6 +59,14 @@ enum class HighlightColorOption(val label: String, val argb: Long) {
     PINK("Pink", 0x55FF80AB)
 }
 
+data class WordBox(
+    val text: String,
+    val leftFrac: Float,
+    val topFrac: Float,
+    val rightFrac: Float,
+    val bottomFrac: Float
+)
+
 data class BookItem(
     val id: String = UUID.randomUUID().toString(),
     val uriString: String,

@@ -11,11 +11,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -27,17 +27,23 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -47,6 +53,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -55,6 +62,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -64,10 +72,13 @@ import com.pdf360.app.data.BookIndexStore
 import com.pdf360.app.engine.*
 import com.pdf360.app.model.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.abs
 
 private fun smartAmoledColorFilter(): ColorFilter {
     val invert = ColorMatrix(
@@ -115,6 +126,39 @@ private fun applyColumnSnap(source: Bitmap, mode: ColumnSnapMode): Bitmap {
     }
 }
 
+private fun visibleWindowForPage(bounds: PageCropBounds, columnSnap: ColumnSnapMode): PageCropBounds {
+    val colLeft = when (columnSnap) {
+        ColumnSnapMode.FULL_PAGE -> 0f
+        ColumnSnapMode.LEFT_COLUMN -> 0f
+        ColumnSnapMode.RIGHT_COLUMN -> 0.46f
+    }
+    val colWidth = when (columnSnap) {
+        ColumnSnapMode.FULL_PAGE -> 1f
+        ColumnSnapMode.LEFT_COLUMN -> 0.54f
+        ColumnSnapMode.RIGHT_COLUMN -> 0.54f
+    }
+    return PageCropBounds(
+        leftFrac = bounds.leftFrac + colLeft * bounds.widthFrac,
+        topFrac = bounds.topFrac,
+        widthFrac = (bounds.widthFrac * colWidth).coerceAtLeast(0.05f),
+        heightFrac = bounds.heightFrac.coerceAtLeast(0.05f)
+    )
+}
+
+private data class PageTextSelection(
+    val pageIndex: Int,
+    val words: List<WordBox>,
+    val startWordIdx: Int,
+    val endWordIdx: Int
+) {
+    val minIdx: Int get() = minOf(startWordIdx, endWordIdx).coerceIn(0, (words.size - 1).coerceAtLeast(0))
+    val maxIdx: Int get() = maxOf(startWordIdx, endWordIdx).coerceIn(0, (words.size - 1).coerceAtLeast(0))
+    val selectedBoxes: List<WordBox>
+        get() = if (words.isEmpty()) emptyList() else words.subList(minIdx, maxIdx + 1)
+    val selectedText: String
+        get() = selectedBoxes.joinToString(" ") { it.text }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReaderEditorScreen(
@@ -134,11 +178,10 @@ fun ReaderEditorScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     val viewerEngine = remember(book.uriString) { StreamingViewerEngine(context) }
-    val textSearchEngine = remember { TextAndSearchEngine(context) }
+    val textSearchEngine = remember(book.uriString) { TextAndSearchEngine(context) }
     val annotationStore = remember { AnnotationStore(context) }
     val studyExportEngine = remember { StudyExportEngine(context) }
     val utilityEngine = remember { PdfUtilityEngine(context) }
-    val splitterEngine = remember { StreamingSplitterEngine(context) }
 
     var totalPages by remember(book.uriString) { mutableIntStateOf(book.pageCount.coerceAtLeast(1)) }
     var isOpening by remember(book.uriString) { mutableStateOf(true) }
@@ -148,20 +191,42 @@ fun ReaderEditorScreen(
     var horizontalBookMode by remember { mutableStateOf(false) }
     var activeTool by remember { mutableStateOf(EditorTool.NONE) }
     var activeHighlightColor by remember { mutableStateOf(HighlightColorOption.YELLOW) }
+    var sPenAutoDraw by remember { mutableStateOf(true) }
 
-    // Zoom state (1.0x .. 4.0x)
+    // Zoom state (1.0x .. 5.0x)
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
 
+    // Clean Chrome & Panels
     var fullScreenMode by remember { mutableStateOf(false) }
+    var showAnnotateBar by remember { mutableStateOf(false) }
+    var showViewSheet by remember { mutableStateOf(false) }
+    var showMoreSheet by remember { mutableStateOf(false) }
     var keepScreenOn by remember { mutableStateOf(true) }
     var reflowMode by remember { mutableStateOf(false) }
     var reflowFontSizeSp by remember { mutableFloatStateOf(17f) }
     var reflowText by remember { mutableStateOf("") }
     var isLoadingReflow by remember { mutableStateOf(false) }
 
+    // Direct On-Page Text Selection
+    var activeSelection by remember(book.uriString) { mutableStateOf<PageTextSelection?>(null) }
+
+    // In-Reader Floating Search Bar State
+    var showSearchBar by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var activeSearchQuery by remember { mutableStateOf("") }
+    var isSearching by remember { mutableStateOf(false) }
+    var searchProgressText by remember { mutableStateOf("") }
+    val searchHits = remember(book.uriString) { mutableStateListOf<SearchHit>() }
+    var activeHitIndex by remember { mutableIntStateOf(-1) }
+    var showSearchListDialog by remember { mutableStateOf(false) }
+    var searchJob by remember { mutableStateOf<Job?>(null) }
+
+    // Cached Chapters (for instant TOC & live scrubber chapter bubble)
+    var cachedChapters by remember(book.id) { mutableStateOf<List<ChapterNode>>(emptyList()) }
+    var isLoadingToc by remember(book.id) { mutableStateOf(false) }
+
     // Dialogs & Sheets
-    var showSearchDialog by remember { mutableStateOf(false) }
     var showTocDialog by remember { mutableStateOf(false) }
     var showSelectCopyDialog by remember { mutableStateOf(false) }
     var selectCopyText by remember { mutableStateOf("") }
@@ -178,7 +243,7 @@ fun ReaderEditorScreen(
     val textBoxes = remember(book.id) { mutableStateListOf<TextBoxAnnotation>() }
     val signatures = remember(book.id) { mutableStateListOf<SignatureStamp>() }
     val bookmarkedPages = remember(book.id) { mutableStateListOf<Int>() }
-    val undoStack = remember(book.id) { mutableStateListOf<Pair<String, String>>() } // (type, id)
+    val undoStack = remember(book.id) { mutableStateListOf<Pair<String, String>>() }
 
     var savedSignatureStrokes by remember { mutableStateOf(annotationStore.loadReusableSignature()) }
     var pendingNotePos by remember { mutableStateOf<Triple<Int, Float, Float>?>(null) }
@@ -219,18 +284,34 @@ fun ReaderEditorScreen(
         }
     }
 
+    val currentChapterTitle by remember(currentPageIndex, cachedChapters) {
+        derivedStateOf {
+            val p1 = currentPageIndex + 1
+            cachedChapters.lastOrNull { p1 in it.startPage..it.endPage }?.title.orEmpty()
+        }
+    }
+
     fun jumpToPage(targetZeroBased: Int, recordJumpBack: Boolean = true) {
         val clamped = targetZeroBased.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
         if (recordJumpBack && clamped != currentPageIndex) jumpBackPage = currentPageIndex
         zoomScale = 1f
         panOffset = Offset.Zero
+        activeSelection = null
+        viewerEngine.clearHiResCache()
         scope.launch {
             if (horizontalBookMode) pagerState.scrollToPage(clamped)
             else listState.scrollToItem(clamped)
         }
     }
 
-    // Keep vertical & horizontal positions synced when switching mode
+    // Auto-dismiss "Back to p.X" pill after 8 seconds so it never blocks text
+    LaunchedEffect(jumpBackPage) {
+        if (jumpBackPage != null) {
+            delay(8000L)
+            jumpBackPage = null
+        }
+    }
+
     LaunchedEffect(horizontalBookMode) {
         if (horizontalBookMode) {
             pagerState.scrollToPage(listState.firstVisibleItemIndex.coerceIn(0, (totalPages - 1).coerceAtLeast(0)))
@@ -256,11 +337,30 @@ fun ReaderEditorScreen(
         onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 
+    // Open viewer immediately, then warm persistent text/search/TOC session quietly in background
     LaunchedEffect(book.uriString) {
         isOpening = true
-        totalPages = runCatching { viewerEngine.open(Uri.parse(book.uriString)) }
+        val uri = Uri.parse(book.uriString)
+        totalPages = runCatching { viewerEngine.open(uri) }
             .getOrDefault(book.pageCount).coerceAtLeast(1)
         isOpening = false
+
+        launch(Dispatchers.IO) {
+            val cached = store.loadCachedOutline(book.id)
+            if (!cached.isNullOrEmpty()) {
+                cachedChapters = cached
+            }
+            val ready = textSearchEngine.ensureSession(uri)
+            if (ready && cached.isNullOrEmpty()) {
+                isLoadingToc = true
+                val fresh = runCatching { textSearchEngine.readOutlineFromSession(uri, totalPages) }.getOrDefault(emptyList())
+                if (fresh.isNotEmpty()) {
+                    store.saveCachedOutline(book.id, fresh)
+                    cachedChapters = fresh
+                }
+                isLoadingToc = false
+            }
+        }
     }
 
     LaunchedEffect(reflowMode, currentPageIndex, book.uriString) {
@@ -274,9 +374,68 @@ fun ReaderEditorScreen(
 
     DisposableEffect(book.uriString) {
         onDispose {
+            searchJob?.cancel()
             store.updateReadingProgress(book.id, currentPageIndex)
             viewerEngine.close()
+            textSearchEngine.closeSession()
         }
+    }
+
+    fun startInReaderSearch(queryToRun: String) {
+        val trimmed = queryToRun.trim()
+        if (trimmed.length < 2) return
+        searchJob?.cancel()
+        activeSearchQuery = trimmed
+        searchHits.clear()
+        activeHitIndex = -1
+        isSearching = true
+        searchProgressText = "0/$totalPages"
+
+        searchJob = scope.launch {
+            val uri = Uri.parse(book.uriString)
+            val chapters = cachedChapters.ifEmpty { store.loadCachedOutline(book.id).orEmpty() }
+            textSearchEngine.searchFullBook(
+                uri = uri,
+                query = trimmed,
+                chapters = chapters,
+                currentPage1Based = currentPageIndex + 1,
+                maxHits = 250,
+                onHitFound = { hit ->
+                    scope.launch {
+                        searchHits.add(hit)
+                        if (activeHitIndex < 0) {
+                            activeHitIndex = 0
+                            if (hit.pageIndexZeroBased != currentPageIndex) {
+                                jumpToPage(hit.pageIndexZeroBased, recordJumpBack = true)
+                            }
+                        }
+                    }
+                },
+                onScanProgress = { done, total ->
+                    scope.launch { searchProgressText = "$done/$total" }
+                }
+            )
+            isSearching = false
+            if (searchHits.isEmpty()) {
+                snackbarHostState.showSnackbar("No matches found for \"$trimmed\"")
+            }
+        }
+    }
+
+    fun stepSearchHit(delta: Int) {
+        if (searchHits.isEmpty()) return
+        val next = (activeHitIndex + delta + searchHits.size) % searchHits.size
+        activeHitIndex = next
+        jumpToPage(searchHits[next].pageIndexZeroBased, recordJumpBack = false)
+    }
+
+    fun closeSearchBar() {
+        searchJob?.cancel()
+        showSearchBar = false
+        isSearching = false
+        activeSearchQuery = ""
+        searchHits.clear()
+        activeHitIndex = -1
     }
 
     fun openSelectAndCopyForCurrentPage() {
@@ -286,6 +445,35 @@ fun ReaderEditorScreen(
             selectCopyText = textSearchEngine.extractPageReflowText(Uri.parse(book.uriString), currentPageIndex)
                 .ifBlank { "No selectable text found on page ${currentPageIndex + 1} (this may be a scanned image page)." }
             isLoadingSelectCopy = false
+        }
+    }
+
+    fun handleLongPressWord(pageIdx: Int, fullPageX: Float, fullPageY: Float) {
+        scope.launch {
+            val words = textSearchEngine.extractPageWords(Uri.parse(book.uriString), pageIdx)
+            if (words.isEmpty()) {
+                snackbarHostState.showSnackbar("Scanned page — no selectable text layer")
+                return@launch
+            }
+            val nearestIdx = findNearestWordIndex(words, fullPageX, fullPageY)
+            if (nearestIdx >= 0) {
+                activeSelection = PageTextSelection(pageIdx, words, nearestIdx, nearestIdx)
+                fullScreenMode = false
+            }
+        }
+    }
+
+    fun handleTapWhileSelecting(pageIdx: Int, fullPageX: Float, fullPageY: Float) {
+        val sel = activeSelection ?: return
+        if (sel.pageIndex != pageIdx) {
+            activeSelection = null
+            return
+        }
+        val nearestIdx = findNearestWordIndex(sel.words, fullPageX, fullPageY, maxDist = 0.08f)
+        if (nearestIdx >= 0) {
+            activeSelection = sel.copy(endWordIdx = nearestIdx)
+        } else {
+            activeSelection = null
         }
     }
 
@@ -343,24 +531,40 @@ fun ReaderEditorScreen(
                             }
                         },
                         title = {
-                            Column {
+                            Column(modifier = Modifier.clickable { showJumpDialog = true }) {
                                 Text(
                                     book.shortBookName,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.titleMedium,
+                                    style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold
                                 )
+                                val subtitle = buildString {
+                                    append("p.${currentPageIndex + 1} / $totalPages")
+                                    if (zoomScale > 1.05f) append(" • ${String.format("%.1fx", zoomScale)}")
+                                    else if (currentChapterTitle.isNotBlank()) append(" • $currentChapterTitle")
+                                }
                                 Text(
-                                    "Page ${currentPageIndex + 1} / $totalPages" + if (zoomScale > 1.05f) " • ${String.format("%.1fx", zoomScale)}" else "",
+                                    subtitle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         },
                         actions = {
+                            IconButton(onClick = {
+                                if (showSearchBar) closeSearchBar() else showSearchBar = true
+                            }) {
+                                Icon(
+                                    Icons.Default.Search,
+                                    contentDescription = "Search",
+                                    tint = if (showSearchBar) MaterialTheme.colorScheme.primary else LocalContentColor.current
+                                )
+                            }
                             IconButton(onClick = { showTocDialog = true }) {
-                                Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = "Chapters TOC")
+                                Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = "Contents")
                             }
                             IconButton(onClick = {
                                 if (isCurrentPageBookmarked) bookmarkedPages.remove(currentPageIndex)
@@ -369,26 +573,83 @@ fun ReaderEditorScreen(
                             }) {
                                 Icon(
                                     imageVector = if (isCurrentPageBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
-                                    contentDescription = "Bookmark Page",
+                                    contentDescription = "Bookmark",
                                     tint = if (isCurrentPageBookmarked) MaterialTheme.colorScheme.secondary else LocalContentColor.current
                                 )
                             }
-                            IconButton(onClick = { showSearchDialog = true }) {
-                                Icon(Icons.Default.Search, contentDescription = "Chapter Search")
-                            }
                             IconButton(onClick = onOpenSplitter) {
-                                Icon(Icons.Default.ContentCut, contentDescription = "Split Chapters")
+                                Icon(Icons.Default.ContentCut, contentDescription = "Split")
                             }
                         }
                     )
+
+                    // Slim In-Reader Floating Search Bar (No blocking popup!)
+                    AnimatedVisibility(visible = showSearchBar) {
+                        Surface(tonalElevation = 6.dp, modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = searchQuery,
+                                    onValueChange = { searchQuery = it },
+                                    placeholder = { Text("Find in book...", style = MaterialTheme.typography.bodySmall) },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.bodySmall,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(onSearch = { startInReaderSearch(searchQuery) }),
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isSearching) {
+                                    Text(
+                                        searchProgressText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(horizontal = 2.dp)
+                                    )
+                                } else if (searchHits.isNotEmpty()) {
+                                    Text(
+                                        "${activeHitIndex + 1}/${searchHits.size}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 2.dp)
+                                    )
+                                } else {
+                                    IconButton(
+                                        enabled = searchQuery.trim().length >= 2,
+                                        onClick = { startInReaderSearch(searchQuery) }
+                                    ) {
+                                        Icon(Icons.Default.Search, contentDescription = "Run Search")
+                                    }
+                                }
+                                if (searchHits.isNotEmpty()) {
+                                    IconButton(onClick = { stepSearchHit(-1) }, modifier = Modifier.size(34.dp)) {
+                                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Previous match")
+                                    }
+                                    IconButton(onClick = { stepSearchHit(1) }, modifier = Modifier.size(34.dp)) {
+                                        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Next match")
+                                    }
+                                    IconButton(onClick = { showSearchListDialog = true }, modifier = Modifier.size(34.dp)) {
+                                        Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = "All matches")
+                                    }
+                                }
+                                IconButton(onClick = { closeSearchBar() }, modifier = Modifier.size(34.dp)) {
+                                    Icon(Icons.Default.Close, contentDescription = "Close Search")
+                                }
+                            }
+                        }
+                    }
 
                     if (openTabs.size > 1) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .horizontalScroll(rememberScrollState())
-                                .padding(horizontal = 12.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                .padding(horizontal = 10.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             openTabs.forEach { tab ->
                                 val isCurrent = tab.id == book.id
@@ -400,7 +661,7 @@ fun ReaderEditorScreen(
                                         Icon(
                                             Icons.Default.Close,
                                             contentDescription = "Close Tab",
-                                            modifier = Modifier.size(16.dp).clickable { onCloseTab(tab) }
+                                            modifier = Modifier.size(14.dp).clickable { onCloseTab(tab) }
                                         )
                                     }
                                 )
@@ -413,178 +674,145 @@ fun ReaderEditorScreen(
         bottomBar = {
             AnimatedVisibility(visible = !fullScreenMode) {
                 Surface(tonalElevation = 4.dp) {
-                    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
-                        // Row 1: Reader view & utility chips
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            AssistChip(
-                                onClick = { openSelectAndCopyForCurrentPage() },
-                                label = { Text("Select Text", maxLines = 1, softWrap = false) },
-                                leadingIcon = { Icon(Icons.Default.ContentCopy, null, Modifier.size(16.dp)) }
-                            )
-                            AssistChip(
-                                onClick = {
-                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "application/pdf"
-                                        putExtra(Intent.EXTRA_STREAM, Uri.parse(book.uriString))
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    runCatching {
-                                        context.startActivity(Intent.createChooser(shareIntent, "Share ${book.shortBookName}"))
-                                    }
-                                },
-                                label = { Text("Share", maxLines = 1, softWrap = false) },
-                                leadingIcon = { Icon(Icons.Default.Share, null, Modifier.size(16.dp)) }
-                            )
-                            FilterChip(
-                                selected = cropMargins,
-                                onClick = { cropMargins = !cropMargins },
-                                label = { Text("Crop") },
-                                leadingIcon = { Icon(Icons.Default.Crop, null, Modifier.size(16.dp)) }
-                            )
-                            FilterChip(
-                                selected = colorMode != ReaderColorMode.ORIGINAL,
-                                onClick = {
-                                    colorMode = when (colorMode) {
-                                        ReaderColorMode.ORIGINAL -> ReaderColorMode.WARM_PAPER
-                                        ReaderColorMode.WARM_PAPER -> ReaderColorMode.SMART_AMOLED
-                                        ReaderColorMode.SMART_AMOLED -> ReaderColorMode.ORIGINAL
-                                    }
-                                },
-                                label = { Text(colorMode.label) }
-                            )
-                            FilterChip(
-                                selected = horizontalBookMode,
-                                onClick = { horizontalBookMode = !horizontalBookMode },
-                                label = { Text(if (horizontalBookMode) "Book Flip" else "Scroll") },
-                                leadingIcon = { Icon(Icons.Default.AutoStories, null, Modifier.size(16.dp)) }
-                            )
-                            FilterChip(
-                                selected = columnSnap != ColumnSnapMode.FULL_PAGE,
-                                onClick = {
-                                    columnSnap = when (columnSnap) {
-                                        ColumnSnapMode.FULL_PAGE -> ColumnSnapMode.LEFT_COLUMN
-                                        ColumnSnapMode.LEFT_COLUMN -> ColumnSnapMode.RIGHT_COLUMN
-                                        ColumnSnapMode.RIGHT_COLUMN -> ColumnSnapMode.FULL_PAGE
-                                    }
-                                },
-                                label = { Text(columnSnap.label) },
-                                leadingIcon = { Icon(Icons.Default.ViewColumn, null, Modifier.size(16.dp)) }
-                            )
-                            FilterChip(
-                                selected = reflowMode,
-                                onClick = { reflowMode = !reflowMode },
-                                label = { Text("Reflow") },
-                                leadingIcon = { Icon(Icons.Default.Article, null, Modifier.size(16.dp)) }
-                            )
-                            FilterChip(
-                                selected = keepScreenOn,
-                                onClick = { keepScreenOn = !keepScreenOn },
-                                label = { Text("Awake") },
-                                leadingIcon = { Icon(Icons.Default.WbSunny, null, Modifier.size(16.dp)) }
-                            )
-                            AssistChip(
-                                onClick = { showJumpDialog = true },
-                                label = { Text("Go p.#") }
-                            )
-                            AssistChip(
-                                onClick = { utilityEngine.printPdf(Uri.parse(book.uriString), book.shortBookName) },
-                                label = { Text("Print") },
-                                leadingIcon = { Icon(Icons.Default.Print, null, Modifier.size(16.dp)) }
-                            )
-                        }
-
-                        // Row 2: Complete Editor Toolkit (with Text Box, Undo, Eraser, Notes, Organizer, Zoom)
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            ToolToggleIcon(Icons.Default.BorderColor, "Highlight", activeTool == EditorTool.HIGHLIGHT) {
-                                activeTool = if (activeTool == EditorTool.HIGHLIGHT) EditorTool.NONE else EditorTool.HIGHLIGHT
-                            }
-                            ToolToggleIcon(Icons.Default.FormatUnderlined, "Underline", activeTool == EditorTool.UNDERLINE) {
-                                activeTool = if (activeTool == EditorTool.UNDERLINE) EditorTool.NONE else EditorTool.UNDERLINE
-                            }
-                            ToolToggleIcon(Icons.Default.Draw, "Draw", activeTool == EditorTool.INK) {
-                                activeTool = if (activeTool == EditorTool.INK) EditorTool.NONE else EditorTool.INK
-                            }
-                            ToolToggleIcon(Icons.Default.StickyNote2, "Sticky Note", activeTool == EditorTool.NOTE) {
-                                activeTool = if (activeTool == EditorTool.NOTE) EditorTool.NONE else EditorTool.NOTE
-                            }
-                            ToolToggleIcon(Icons.Default.Title, "Typed Text Box", activeTool == EditorTool.TEXT_BOX) {
-                                activeTool = if (activeTool == EditorTool.TEXT_BOX) EditorTool.NONE else EditorTool.TEXT_BOX
-                                if (activeTool == EditorTool.TEXT_BOX) {
-                                    scope.launch { snackbarHostState.showSnackbar("Tap anywhere on the page to place typed text") }
-                                }
-                            }
-                            ToolToggleIcon(Icons.Default.CropFree, "Snap Table", activeTool == EditorTool.CROP_SHARE) {
-                                activeTool = if (activeTool == EditorTool.CROP_SHARE) EditorTool.NONE else EditorTool.CROP_SHARE
-                                if (activeTool == EditorTool.CROP_SHARE) {
-                                    scope.launch { snackbarHostState.showSnackbar("Drag a box over any table or diagram to share crisp PNG") }
-                                }
-                            }
-                            ToolToggleIcon(Icons.Default.EditNote, "Sign", activeTool == EditorTool.SIGNATURE) {
-                                if (savedSignatureStrokes.isEmpty()) showSignaturePad = true
-                                else activeTool = if (activeTool == EditorTool.SIGNATURE) EditorTool.NONE else EditorTool.SIGNATURE
-                            }
-                            IconButton(onClick = { performUndo() }, enabled = undoStack.isNotEmpty()) {
-                                Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
-                            }
-                            IconButton(onClick = { clearCurrentPageMarkup() }) {
-                                Icon(Icons.Default.DeleteSweep, contentDescription = "Clear Page Markup")
-                            }
-                            IconButton(onClick = { showRevisionSheet = true }) {
-                                Icon(Icons.Default.Bookmarks, contentDescription = "Notes & Bookmarks")
-                            }
-                            IconButton(onClick = { onOpenOrganizer(currentPageIndex) }) {
-                                Icon(Icons.Default.GridView, contentDescription = "Page Organizer")
-                            }
-                            IconButton(onClick = { zoomScale = (zoomScale + 0.5f).coerceAtMost(4f) }) {
-                                Icon(Icons.Default.ZoomIn, contentDescription = "Zoom In")
-                            }
-                            if (zoomScale > 1.05f) {
-                                IconButton(onClick = { zoomScale = 1f; panOffset = Offset.Zero }) {
-                                    Icon(Icons.Default.ZoomOutMap, contentDescription = "Reset Zoom")
-                                }
-                            }
-                            IconButton(onClick = { fullScreenMode = true }) {
-                                Icon(Icons.Default.Fullscreen, contentDescription = "Full Screen")
-                            }
-                        }
-
-                        if (activeTool == EditorTool.HIGHLIGHT || activeTool == EditorTool.UNDERLINE) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        // Compact Floating Annotate Bar (ONLY visible when user taps Annotate!)
+                        AnimatedVisibility(visible = showAnnotateBar) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
                             ) {
-                                Text("Color:", style = MaterialTheme.typography.labelSmall)
-                                HighlightColorOption.entries.forEach { opt ->
-                                    Box(
-                                        modifier = Modifier
-                                            .size(24.dp)
-                                            .background(Color(opt.argb or 0xFF000000), CircleShape)
-                                            .border(
-                                                width = if (activeHighlightColor == opt) 2.5.dp else 1.dp,
-                                                color = if (activeHighlightColor == opt) MaterialTheme.colorScheme.onBackground else Color.Gray,
-                                                shape = CircleShape
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    ToolToggleIcon(Icons.Default.BorderColor, "Highlight", activeTool == EditorTool.HIGHLIGHT) {
+                                        activeTool = if (activeTool == EditorTool.HIGHLIGHT) EditorTool.NONE else EditorTool.HIGHLIGHT
+                                    }
+                                    ToolToggleIcon(Icons.Default.FormatUnderlined, "Underline", activeTool == EditorTool.UNDERLINE) {
+                                        activeTool = if (activeTool == EditorTool.UNDERLINE) EditorTool.NONE else EditorTool.UNDERLINE
+                                    }
+                                    ToolToggleIcon(Icons.Default.Draw, "Draw", activeTool == EditorTool.INK) {
+                                        activeTool = if (activeTool == EditorTool.INK) EditorTool.NONE else EditorTool.INK
+                                    }
+                                    ToolToggleIcon(Icons.Default.StickyNote2, "Sticky Note", activeTool == EditorTool.NOTE) {
+                                        activeTool = if (activeTool == EditorTool.NOTE) EditorTool.NONE else EditorTool.NOTE
+                                    }
+                                    ToolToggleIcon(Icons.Default.Title, "Text Box", activeTool == EditorTool.TEXT_BOX) {
+                                        activeTool = if (activeTool == EditorTool.TEXT_BOX) EditorTool.NONE else EditorTool.TEXT_BOX
+                                    }
+                                    ToolToggleIcon(Icons.Default.CropFree, "Snap Table", activeTool == EditorTool.CROP_SHARE) {
+                                        activeTool = if (activeTool == EditorTool.CROP_SHARE) EditorTool.NONE else EditorTool.CROP_SHARE
+                                    }
+                                    ToolToggleIcon(Icons.Default.EditNote, "Sign", activeTool == EditorTool.SIGNATURE) {
+                                        if (savedSignatureStrokes.isEmpty()) showSignaturePad = true
+                                        else activeTool = if (activeTool == EditorTool.SIGNATURE) EditorTool.NONE else EditorTool.SIGNATURE
+                                    }
+                                    IconButton(onClick = { performUndo() }, enabled = undoStack.isNotEmpty(), modifier = Modifier.size(38.dp)) {
+                                        Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
+                                    }
+                                    IconButton(onClick = { clearCurrentPageMarkup() }, modifier = Modifier.size(38.dp)) {
+                                        Icon(Icons.Default.DeleteSweep, contentDescription = "Clear Page")
+                                    }
+                                    IconButton(onClick = { activeTool = EditorTool.NONE; showAnnotateBar = false }, modifier = Modifier.size(38.dp)) {
+                                        Icon(Icons.Default.Close, contentDescription = "Done Annotating")
+                                    }
+                                }
+                                if (activeTool == EditorTool.HIGHLIGHT || activeTool == EditorTool.UNDERLINE) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("Color:", style = MaterialTheme.typography.labelSmall)
+                                        HighlightColorOption.entries.forEach { opt ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(20.dp)
+                                                    .background(Color(opt.argb or 0xFF000000), CircleShape)
+                                                    .border(
+                                                        width = if (activeHighlightColor == opt) 2.5.dp else 1.dp,
+                                                        color = if (activeHighlightColor == opt) MaterialTheme.colorScheme.onBackground else Color.Gray,
+                                                        shape = CircleShape
+                                                    )
+                                                    .clickable { activeHighlightColor = opt }
                                             )
-                                            .clickable { activeHighlightColor = opt }
-                                    )
+                                        }
+                                    }
                                 }
                             }
                         }
 
-                        if (totalPages > 1) {
-                            Slider(
-                                value = currentPageIndex.toFloat(),
-                                onValueChange = { target -> jumpToPage(target.toInt(), recordJumpBack = jumpBackPage == null) },
-                                valueRange = 0f..(totalPages - 1).toFloat()
+                        // ONE sleek minimal bottom bar (~52 dp): compact page scrubber + 3 clean buttons
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                "${currentPageIndex + 1}/$totalPages",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { showJumpDialog = true }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
                             )
+
+                            if (totalPages > 1) {
+                                Slider(
+                                    value = currentPageIndex.toFloat(),
+                                    onValueChange = { target -> jumpToPage(target.toInt(), recordJumpBack = jumpBackPage == null) },
+                                    valueRange = 0f..(totalPages - 1).toFloat(),
+                                    modifier = Modifier.weight(1f).height(28.dp)
+                                )
+                            } else {
+                                Spacer(Modifier.weight(1f))
+                            }
+
+                            if (zoomScale > 1.05f) {
+                                IconButton(
+                                    onClick = { zoomScale = 1f; panOffset = Offset.Zero; viewerEngine.clearHiResCache() },
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Icon(Icons.Default.ZoomOutMap, contentDescription = "Reset Zoom", modifier = Modifier.size(20.dp))
+                                }
+                            }
+
+                            IconButton(
+                                onClick = {
+                                    showAnnotateBar = !showAnnotateBar
+                                    if (!showAnnotateBar) activeTool = EditorTool.NONE
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Edit,
+                                    contentDescription = "Annotate",
+                                    tint = if (showAnnotateBar || activeTool != EditorTool.NONE) MaterialTheme.colorScheme.primary else LocalContentColor.current,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+
+                            IconButton(
+                                onClick = { showViewSheet = true },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Default.Tune, contentDescription = "View Options", modifier = Modifier.size(20.dp))
+                            }
+
+                            IconButton(
+                                onClick = { showMoreSheet = true },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "More", modifier = Modifier.size(20.dp))
+                            }
                         }
                     }
                 }
@@ -606,7 +834,6 @@ fun ReaderEditorScreen(
             if (isOpening) {
                 CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
             } else if (reflowMode) {
-                // Selectable E-Book / Reflow Mode (long-press any word to copy!)
                 Column(modifier = Modifier.fillMaxSize().padding(18.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -614,7 +841,7 @@ fun ReaderEditorScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            "Reflow Mode (Selectable) • p.${currentPageIndex + 1}",
+                            "Reflow Mode • p.${currentPageIndex + 1}",
                             style = MaterialTheme.typography.labelLarge,
                             color = if (colorMode == ReaderColorMode.SMART_AMOLED) Color(0xFF8BE2EC) else MaterialTheme.colorScheme.primary
                         )
@@ -658,10 +885,12 @@ fun ReaderEditorScreen(
                     modifier = Modifier.fillMaxSize(),
                     userScrollEnabled = zoomScale <= 1.05f && activeTool == EditorTool.NONE
                 ) { pageIdx ->
-                    Box(modifier = Modifier.fillMaxSize().padding(6.dp), contentAlignment = Alignment.Center) {
+                    Box(modifier = Modifier.fillMaxSize().padding(4.dp), contentAlignment = Alignment.Center) {
                         PdfPageView(
                             pageIndex = pageIdx,
+                            bookUri = Uri.parse(book.uriString),
                             engine = viewerEngine,
+                            textSearchEngine = textSearchEngine,
                             targetWidthPx = screenWidthPx,
                             cropMargins = cropMargins,
                             columnSnap = columnSnap,
@@ -671,13 +900,18 @@ fun ReaderEditorScreen(
                             onZoomChange = { s, p -> zoomScale = s; panOffset = p },
                             activeTool = activeTool,
                             activeHighlightColor = activeHighlightColor,
+                            sPenAutoDraw = sPenAutoDraw,
+                            activeSearchQuery = activeSearchQuery,
+                            selectedWordBoxes = if (activeSelection?.pageIndex == pageIdx) activeSelection!!.selectedBoxes else emptyList(),
+                            isSelectingText = activeSelection?.pageIndex == pageIdx,
                             pageHighlights = highlights.filter { it.pageIndex == pageIdx },
                             pageStrokes = inkStrokes.filter { it.pageIndex == pageIdx },
                             pageNotes = stickyNotes.filter { it.pageIndex == pageIdx },
                             pageTextBoxes = textBoxes.filter { it.pageIndex == pageIdx },
                             pageSignatures = signatures.filter { it.pageIndex == pageIdx },
                             onTapToggleFullScreen = { if (activeTool == EditorTool.NONE) fullScreenMode = !fullScreenMode },
-                            onLongPressSelectText = { openSelectAndCopyForCurrentPage() },
+                            onLongPressWordAt = { px, py -> handleLongPressWord(pageIdx, px, py) },
+                            onTapWhileSelecting = { px, py -> handleTapWhileSelecting(pageIdx, px, py) },
                             onTapExistingNote = { editingNote = it },
                             onAddHighlight = { highlights.add(it); undoStack.add("H" to it.id); persistAnnotations() },
                             onAddStroke = { inkStrokes.add(it); undoStack.add("S" to it.id); persistAnnotations() },
@@ -703,14 +937,16 @@ fun ReaderEditorScreen(
                 LazyColumn(
                     state = listState,
                     userScrollEnabled = zoomScale <= 1.05f && activeTool == EditorTool.NONE,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(vertical = 8.dp, horizontal = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(vertical = 6.dp, horizontal = 4.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
                     items(count = totalPages, key = { it }) { pageIdx ->
                         PdfPageView(
                             pageIndex = pageIdx,
+                            bookUri = Uri.parse(book.uriString),
                             engine = viewerEngine,
+                            textSearchEngine = textSearchEngine,
                             targetWidthPx = screenWidthPx,
                             cropMargins = cropMargins,
                             columnSnap = columnSnap,
@@ -720,13 +956,18 @@ fun ReaderEditorScreen(
                             onZoomChange = { s, p -> zoomScale = s; panOffset = p },
                             activeTool = activeTool,
                             activeHighlightColor = activeHighlightColor,
+                            sPenAutoDraw = sPenAutoDraw,
+                            activeSearchQuery = activeSearchQuery,
+                            selectedWordBoxes = if (activeSelection?.pageIndex == pageIdx) activeSelection!!.selectedBoxes else emptyList(),
+                            isSelectingText = activeSelection?.pageIndex == pageIdx,
                             pageHighlights = highlights.filter { it.pageIndex == pageIdx },
                             pageStrokes = inkStrokes.filter { it.pageIndex == pageIdx },
                             pageNotes = stickyNotes.filter { it.pageIndex == pageIdx },
                             pageTextBoxes = textBoxes.filter { it.pageIndex == pageIdx },
                             pageSignatures = signatures.filter { it.pageIndex == pageIdx },
                             onTapToggleFullScreen = { if (activeTool == EditorTool.NONE) fullScreenMode = !fullScreenMode },
-                            onLongPressSelectText = { openSelectAndCopyForCurrentPage() },
+                            onLongPressWordAt = { px, py -> handleLongPressWord(pageIdx, px, py) },
+                            onTapWhileSelecting = { px, py -> handleTapWhileSelecting(pageIdx, px, py) },
                             onTapExistingNote = { editingNote = it },
                             onAddHighlight = { highlights.add(it); undoStack.add("H" to it.id); persistAnnotations() },
                             onAddStroke = { inkStrokes.add(it); undoStack.add("S" to it.id); persistAnnotations() },
@@ -745,6 +986,92 @@ fun ReaderEditorScreen(
                                     if (crisp != null) shareCroppedTableBitmap(crisp, pageIdx)
                                 }
                             }
+                        )
+                    }
+                }
+            }
+
+            // Floating Direct Text-Selection Action Pill (Copy | Highlight | Underline | Search | All | X)
+            activeSelection?.let { sel ->
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    tonalElevation = 8.dp,
+                    shadowElevation = 6.dp,
+                    color = MaterialTheme.colorScheme.inverseSurface,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 10.dp, start = 12.dp, end = 12.dp)
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            TextButton(onClick = {
+                                val txt = sel.selectedText
+                                clipboard.setText(AnnotatedString(txt))
+                                activeSelection = null
+                                scope.launch { snackbarHostState.showSnackbar("Copied: ${txt.take(40)}") }
+                            }) {
+                                Text("Copy", color = MaterialTheme.colorScheme.inverseOnSurface, fontWeight = FontWeight.SemiBold)
+                            }
+                            TextButton(onClick = {
+                                val vis = visibleWindowForPage(viewerEngine.getCropBounds(sel.pageIndex, cropMargins), columnSnap)
+                                sel.selectedBoxes.forEach { wb ->
+                                    val rect = HighlightRect(
+                                        pageIndex = sel.pageIndex,
+                                        leftFrac = ((wb.leftFrac - vis.leftFrac) / vis.widthFrac).coerceIn(0f, 1f),
+                                        topFrac = ((wb.topFrac - vis.topFrac) / vis.heightFrac).coerceIn(0f, 1f),
+                                        rightFrac = ((wb.rightFrac - vis.leftFrac) / vis.widthFrac).coerceIn(0f, 1f),
+                                        bottomFrac = ((wb.bottomFrac - vis.topFrac) / vis.heightFrac).coerceIn(0f, 1f),
+                                        colorArgb = activeHighlightColor.argb,
+                                        isUnderline = false
+                                    )
+                                    highlights.add(rect)
+                                    undoStack.add("H" to rect.id)
+                                }
+                                persistAnnotations()
+                                activeSelection = null
+                            }) {
+                                Text("Highlight", color = MaterialTheme.colorScheme.inverseOnSurface)
+                            }
+                            TextButton(onClick = {
+                                val vis = visibleWindowForPage(viewerEngine.getCropBounds(sel.pageIndex, cropMargins), columnSnap)
+                                sel.selectedBoxes.forEach { wb ->
+                                    val rect = HighlightRect(
+                                        pageIndex = sel.pageIndex,
+                                        leftFrac = ((wb.leftFrac - vis.leftFrac) / vis.widthFrac).coerceIn(0f, 1f),
+                                        topFrac = ((wb.topFrac - vis.topFrac) / vis.heightFrac).coerceIn(0f, 1f),
+                                        rightFrac = ((wb.rightFrac - vis.leftFrac) / vis.widthFrac).coerceIn(0f, 1f),
+                                        bottomFrac = ((wb.bottomFrac - vis.topFrac) / vis.heightFrac).coerceIn(0f, 1f),
+                                        colorArgb = activeHighlightColor.argb,
+                                        isUnderline = true
+                                    )
+                                    highlights.add(rect)
+                                    undoStack.add("H" to rect.id)
+                                }
+                                persistAnnotations()
+                                activeSelection = null
+                            }) {
+                                Text("Underline", color = MaterialTheme.colorScheme.inverseOnSurface)
+                            }
+                            TextButton(onClick = {
+                                val q = sel.selectedText.take(40)
+                                activeSelection = null
+                                showSearchBar = true
+                                searchQuery = q
+                                startInReaderSearch(q)
+                            }) {
+                                Text("Search", color = MaterialTheme.colorScheme.inverseOnSurface)
+                            }
+                            IconButton(onClick = { activeSelection = null }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear Selection", tint = MaterialTheme.colorScheme.inverseOnSurface, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                        Text(
+                            "Tap another word to extend selection",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.inverseOnSurface.copy(alpha = 0.72f)
                         )
                     }
                 }
@@ -771,36 +1098,220 @@ fun ReaderEditorScreen(
                 }
             }
 
+            // Dismissible "Back to p.X" pill (with X button + 8s auto-fade so it never blocks text)
             jumpBackPage?.let { prevPage ->
-                if (prevPage != currentPageIndex && !fullScreenMode) {
-                    ExtendedFloatingActionButton(
-                        onClick = {
-                            val target = prevPage
-                            jumpBackPage = null
-                            jumpToPage(target, recordJumpBack = false)
-                        },
-                        modifier = Modifier.align(Alignment.TopEnd).padding(12.dp),
-                        icon = { Icon(Icons.AutoMirrored.Filled.ArrowBack, null) },
-                        text = { Text("Back to p.${prevPage + 1}") }
-                    )
+                if (prevPage != currentPageIndex && !fullScreenMode && activeSelection == null) {
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        tonalElevation = 6.dp,
+                        shadowElevation = 4.dp,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.align(Alignment.TopEnd).padding(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.clickable {
+                                    val target = prevPage
+                                    jumpBackPage = null
+                                    jumpToPage(target, recordJumpBack = false)
+                                }
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("p.${prevPage + 1}", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                            }
+                            IconButton(onClick = { jumpBackPage = null }, modifier = Modifier.size(26.dp)) {
+                                Icon(Icons.Default.Close, contentDescription = "Dismiss", modifier = Modifier.size(14.dp))
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Select & Copy Text Dialog (triggered by "Select Text" button OR long-pressing any page!)
+    // Clean View Options Bottom Sheet
+    if (showViewSheet) {
+        ModalBottomSheet(onDismissRequest = { showViewSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Reading View", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+
+                // Theme chips
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ReaderColorMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = colorMode == mode,
+                            onClick = { colorMode = mode },
+                            label = { Text(mode.label) }
+                        )
+                    }
+                }
+
+                // Layout chips
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    FilterChip(
+                        selected = !horizontalBookMode,
+                        onClick = { horizontalBookMode = false },
+                        label = { Text("Vertical Scroll") }
+                    )
+                    FilterChip(
+                        selected = horizontalBookMode,
+                        onClick = { horizontalBookMode = true },
+                        label = { Text("Book Flip") }
+                    )
+                    FilterChip(
+                        selected = cropMargins,
+                        onClick = { cropMargins = !cropMargins },
+                        label = { Text("Crop Margins") }
+                    )
+                    FilterChip(
+                        selected = reflowMode,
+                        onClick = { reflowMode = !reflowMode; showViewSheet = false },
+                        label = { Text("Text Reflow") }
+                    )
+                }
+
+                // Column Snap chips
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ColumnSnapMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = columnSnap == mode,
+                            onClick = { columnSnap = mode },
+                            label = { Text(mode.label) }
+                        )
+                    }
+                }
+
+                // Toggles: Keep Awake & S Pen Auto-Draw
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Keep Screen Awake", style = MaterialTheme.typography.bodyMedium)
+                    Switch(checked = keepScreenOn, onCheckedChange = { keepScreenOn = it })
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("S Pen Auto-Draw", style = MaterialTheme.typography.bodyMedium)
+                        Text("Write with stylus while fingers scroll & zoom", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(checked = sPenAutoDraw, onCheckedChange = { sPenAutoDraw = it })
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+    }
+
+    // Clean More Actions Bottom Sheet
+    if (showMoreSheet) {
+        ModalBottomSheet(onDismissRequest = { showMoreSheet = false }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text("Tools & Actions", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                SheetActionRow(Icons.Default.ContentCopy, "Copy Full Page Text") {
+                    showMoreSheet = false
+                    openSelectAndCopyForCurrentPage()
+                }
+                SheetActionRow(Icons.Default.Bookmarks, "Bookmarks, Notes & Highlights") {
+                    showMoreSheet = false
+                    showRevisionSheet = true
+                }
+                SheetActionRow(Icons.Default.GridView, "Page Organizer") {
+                    showMoreSheet = false
+                    onOpenOrganizer(currentPageIndex)
+                }
+                SheetActionRow(Icons.Default.Share, "Share PDF") {
+                    showMoreSheet = false
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/pdf"
+                        putExtra(Intent.EXTRA_STREAM, Uri.parse(book.uriString))
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    runCatching { context.startActivity(Intent.createChooser(shareIntent, "Share ${book.shortBookName}")) }
+                }
+                SheetActionRow(Icons.Default.Print, "Print PDF") {
+                    showMoreSheet = false
+                    utilityEngine.printPdf(Uri.parse(book.uriString), book.shortBookName)
+                }
+                SheetActionRow(Icons.Default.Fullscreen, "Full Screen") {
+                    showMoreSheet = false
+                    fullScreenMode = true
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+        }
+    }
+
+    // Full-Book Search Matches Grouped by Chapter (when user taps List icon on search bar)
+    if (showSearchListDialog) {
+        val groups = remember(searchHits.size) { textSearchEngine.groupHitsByChapter(searchHits.toList()) }
+        AlertDialog(
+            onDismissRequest = { showSearchListDialog = false },
+            title = { Text("Matches for \"$activeSearchQuery\" (${searchHits.size})") },
+            text = {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    groups.forEach { group ->
+                        item(key = "hdr_${group.chapterTitle}") {
+                            Text(
+                                "${group.chapterTitle} (${group.hits.size})",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        items(group.hits, key = { "${group.chapterTitle}_${it.pageIndexZeroBased}" }) { hit ->
+                            Card(
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    val idx = searchHits.indexOfFirst { it.pageIndexZeroBased == hit.pageIndexZeroBased }
+                                    if (idx >= 0) activeHitIndex = idx
+                                    showSearchListDialog = false
+                                    jumpToPage(hit.pageIndexZeroBased)
+                                }
+                            ) {
+                                Column(Modifier.padding(10.dp)) {
+                                    Text("Page ${hit.pageIndexZeroBased + 1}", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                                    Text(hit.snippet, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showSearchListDialog = false }) { Text("Close") } }
+        )
+    }
+
+    // Full-Page Copy Fallback Dialog
     if (showSelectCopyDialog) {
         AlertDialog(
             onDismissRequest = { showSelectCopyDialog = false },
-            title = { Text("Select & Copy Text • Page ${currentPageIndex + 1}") },
+            title = { Text("Page ${currentPageIndex + 1} Text") },
             text = {
                 Column(modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp)) {
-                    Text(
-                        "Long-press any word below to select & copy, or tap Copy All.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.height(8.dp))
                     if (isLoadingSelectCopy) {
                         Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator()
@@ -820,7 +1331,7 @@ fun ReaderEditorScreen(
                     onClick = {
                         clipboard.setText(AnnotatedString(selectCopyText))
                         showSelectCopyDialog = false
-                        scope.launch { snackbarHostState.showSnackbar("Copied page ${currentPageIndex + 1} text!") }
+                        scope.launch { snackbarHostState.showSnackbar("Copied page ${currentPageIndex + 1} text") }
                     }
                 ) { Text("Copy All") }
             },
@@ -830,26 +1341,23 @@ fun ReaderEditorScreen(
         )
     }
 
-    // In-Reader Table of Contents (Chapters) Dialog
+    // In-Reader Table of Contents (uses warm session — instant!)
     if (showTocDialog) {
         var tocSearch by remember { mutableStateOf("") }
-        var tocChapters by remember { mutableStateOf<List<ChapterNode>>(emptyList()) }
-        var loadingToc by remember { mutableStateOf(true) }
-
-        LaunchedEffect(book.id) {
-            loadingToc = true
-            val cached = store.loadCachedOutline(book.id)
-            tocChapters = if (!cached.isNullOrEmpty()) cached
-            else {
-                val fresh = runCatching { splitterEngine.readOutline(Uri.parse(book.uriString), totalPages) }.getOrDefault(emptyList())
-                if (fresh.isNotEmpty()) store.saveCachedOutline(book.id, fresh)
-                fresh
+        LaunchedEffect(book.id, showTocDialog) {
+            if (cachedChapters.isEmpty() && !isLoadingToc) {
+                isLoadingToc = true
+                val fresh = runCatching { textSearchEngine.readOutlineFromSession(Uri.parse(book.uriString), totalPages) }.getOrDefault(emptyList())
+                if (fresh.isNotEmpty()) {
+                    store.saveCachedOutline(book.id, fresh)
+                    cachedChapters = fresh
+                }
+                isLoadingToc = false
             }
-            loadingToc = false
         }
 
-        val shownToc = remember(tocChapters, tocSearch) {
-            SmallAiBrainEngine.semanticFilterChapters(tocChapters, tocSearch)
+        val shownToc = remember(cachedChapters, tocSearch) {
+            SmallAiBrainEngine.semanticFilterChapters(cachedChapters, tocSearch)
         }
 
         AlertDialog(
@@ -860,15 +1368,17 @@ fun ReaderEditorScreen(
                     OutlinedTextField(
                         value = tocSearch,
                         onValueChange = { tocSearch = it },
-                        placeholder = { Text("Smart chapter search...") },
+                        placeholder = { Text("Filter chapters...") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(Modifier.height(8.dp))
-                    if (loadingToc) {
+                    if (isLoadingToc) {
                         Box(Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator()
                         }
+                    } else if (shownToc.isEmpty()) {
+                        Text("No embedded chapters found in this PDF.", style = MaterialTheme.typography.bodySmall)
                     } else {
                         LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             items(shownToc, key = { it.id }) { ch ->
@@ -894,7 +1404,7 @@ fun ReaderEditorScreen(
         )
     }
 
-    // Study Notes, Highlights & Bookmarked Pages Drawer
+    // Study Notes, Highlights & Bookmarked Pages Dialog
     if (showRevisionSheet) {
         AlertDialog(
             onDismissRequest = { showRevisionSheet = false },
@@ -937,7 +1447,7 @@ fun ReaderEditorScreen(
                                 Card(shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().clickable {
                                     showRevisionSheet = false; jumpToPage(hl.pageIndex)
                                 }) {
-                                    Text("Highlighted Page ${hl.pageIndex + 1} — tap to jump", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(10.dp))
+                                    Text("Highlighted Page ${hl.pageIndex + 1}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(10.dp))
                                 }
                             }
                         }
@@ -970,15 +1480,12 @@ fun ReaderEditorScreen(
         )
     }
 
-    // View / Edit / Delete Existing Sticky Note when tapped directly on the page!
     editingNote?.let { existing ->
         var editText by remember(existing.id) { mutableStateOf(existing.text) }
         AlertDialog(
             onDismissRequest = { editingNote = null },
             title = { Text("Sticky Note • Page ${existing.pageIndex + 1}") },
-            text = {
-                OutlinedTextField(value = editText, onValueChange = { editText = it }, minLines = 3)
-            },
+            text = { OutlinedTextField(value = editText, onValueChange = { editText = it }, minLines = 3) },
             confirmButton = {
                 Button(onClick = {
                     val idx = stickyNotes.indexOfFirst { it.id == existing.id }
@@ -997,15 +1504,12 @@ fun ReaderEditorScreen(
         )
     }
 
-    // Add New Typed Text Box Dialog
     pendingTextBoxPos?.let { (pIdx, xFrac, yFrac) ->
         var boxText by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { pendingTextBoxPos = null },
             title = { Text("Add Typed Text (Page ${pIdx + 1})") },
-            text = {
-                OutlinedTextField(value = boxText, onValueChange = { boxText = it }, label = { Text("Text label") }, singleLine = true)
-            },
+            text = { OutlinedTextField(value = boxText, onValueChange = { boxText = it }, label = { Text("Text label") }, singleLine = true) },
             confirmButton = {
                 Button(onClick = {
                     if (boxText.isNotBlank()) {
@@ -1068,17 +1572,6 @@ fun ReaderEditorScreen(
         )
     }
 
-    if (showSearchDialog) {
-        ChapterGroupedSearchDialog(
-            book = book,
-            currentPage1Based = currentPageIndex + 1,
-            store = store,
-            searchEngine = textSearchEngine,
-            onDismiss = { showSearchDialog = false },
-            onJumpToHit = { hitPage -> showSearchDialog = false; jumpToPage(hitPage) }
-        )
-    }
-
     if (showJumpDialog) {
         var pageInput by remember { mutableStateOf("${currentPageIndex + 1}") }
         AlertDialog(
@@ -1120,6 +1613,57 @@ fun ReaderEditorScreen(
     }
 }
 
+private fun findNearestWordIndex(
+    words: List<WordBox>,
+    px: Float,
+    py: Float,
+    maxDist: Float = 0.12f
+): Int {
+    if (words.isEmpty()) return -1
+    var bestIdx = -1
+    var bestDistSq = maxDist * maxDist
+    for (i in words.indices) {
+        val w = words[i]
+        val dx = when {
+            px < w.leftFrac -> w.leftFrac - px
+            px > w.rightFrac -> px - w.rightFrac
+            else -> 0f
+        }
+        val dy = when {
+            py < w.topFrac -> w.topFrac - py
+            py > w.bottomFrac -> py - w.bottomFrac
+            else -> 0f
+        }
+        val d2 = dx * dx + dy * dy
+        if (d2 == 0f) return i
+        if (d2 < bestDistSq) {
+            bestDistSq = d2
+            bestIdx = i
+        }
+    }
+    return bestIdx
+}
+
+@Composable
+private fun SheetActionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(22.dp))
+        Text(label, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
 @Composable
 private fun ToolToggleIcon(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -1127,88 +1671,17 @@ private fun ToolToggleIcon(
     active: Boolean,
     onClick: () -> Unit
 ) {
-    IconButton(onClick = onClick) {
+    IconButton(onClick = onClick, modifier = Modifier.size(38.dp)) {
         Icon(imageVector = icon, contentDescription = description, tint = if (active) MaterialTheme.colorScheme.primary else LocalContentColor.current)
     }
 }
 
 @Composable
-private fun ChapterGroupedSearchDialog(
-    book: BookItem,
-    currentPage1Based: Int,
-    store: BookIndexStore,
-    searchEngine: TextAndSearchEngine,
-    onDismiss: () -> Unit,
-    onJumpToHit: (Int) -> Unit
-) {
-    val scope = rememberCoroutineScope()
-    var query by remember { mutableStateOf("") }
-    var searchFromCurrent by remember { mutableStateOf(false) }
-    var isSearching by remember { mutableStateOf(false) }
-    var progressText by remember { mutableStateOf("") }
-    var groups by remember { mutableStateOf<List<ChapterSearchGroup>>(emptyList()) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Chapter-Grouped Search") },
-        text = {
-            Column(modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp)) {
-                OutlinedTextField(value = query, onValueChange = { query = it }, placeholder = { Text("Search keyword (e.g. Heart Failure)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(6.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = searchFromCurrent, onCheckedChange = { searchFromCurrent = it })
-                    Text("Start from current page (p.$currentPage1Based)", style = MaterialTheme.typography.bodySmall)
-                }
-                Button(
-                    enabled = !isSearching && query.trim().length >= 2,
-                    onClick = {
-                        isSearching = true
-                        progressText = "Scanning pages..."
-                        scope.launch {
-                            val chapters = store.loadCachedOutline(book.id).orEmpty()
-                            groups = searchEngine.searchGroupedByChapter(
-                                uri = Uri.parse(book.uriString),
-                                query = query,
-                                chapters = chapters,
-                                startPage1Based = if (searchFromCurrent) currentPage1Based else 1,
-                                maxPagesToScan = 500
-                            ) { done, total -> progressText = "Scanned $done / $total pages..." }
-                            isSearching = false
-                            progressText = if (groups.isEmpty()) "No matches found in scanned range." else ""
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text(if (isSearching) progressText else "Search") }
-                Spacer(Modifier.height(8.dp))
-                if (progressText.isNotBlank() && !isSearching) {
-                    Text(progressText, style = MaterialTheme.typography.bodySmall)
-                } else {
-                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        groups.forEach { group ->
-                            item(key = "hdr_${group.chapterTitle}") {
-                                Text("${group.chapterTitle} (${group.hits.size})", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                            }
-                            items(group.hits, key = { "${group.chapterTitle}_${it.pageIndexZeroBased}" }) { hit ->
-                                Card(shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth().clickable { onJumpToHit(hit.pageIndexZeroBased) }) {
-                                    Column(Modifier.padding(10.dp)) {
-                                        Text("Page ${hit.pageIndexZeroBased + 1}", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                                        Text(hit.snippet, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
-    )
-}
-
-@Composable
 private fun PdfPageView(
     pageIndex: Int,
+    bookUri: Uri,
     engine: StreamingViewerEngine,
+    textSearchEngine: TextAndSearchEngine,
     targetWidthPx: Int,
     cropMargins: Boolean,
     columnSnap: ColumnSnapMode,
@@ -1218,13 +1691,18 @@ private fun PdfPageView(
     onZoomChange: (Float, Offset) -> Unit,
     activeTool: EditorTool,
     activeHighlightColor: HighlightColorOption,
+    sPenAutoDraw: Boolean,
+    activeSearchQuery: String,
+    selectedWordBoxes: List<WordBox>,
+    isSelectingText: Boolean,
     pageHighlights: List<HighlightRect>,
     pageStrokes: List<InkStroke>,
     pageNotes: List<StickyNoteItem>,
     pageTextBoxes: List<TextBoxAnnotation>,
     pageSignatures: List<SignatureStamp>,
     onTapToggleFullScreen: () -> Unit,
-    onLongPressSelectText: () -> Unit,
+    onLongPressWordAt: (Float, Float) -> Unit,
+    onTapWhileSelecting: (Float, Float) -> Unit,
     onTapExistingNote: (StickyNoteItem) -> Unit,
     onAddHighlight: (HighlightRect) -> Unit,
     onAddStroke: (InkStroke) -> Unit,
@@ -1234,9 +1712,29 @@ private fun PdfPageView(
     onCropShareRegion: (Float, Float, Float, Float) -> Unit
 ) {
     var rawBitmap by remember(pageIndex, cropMargins) { mutableStateOf<Bitmap?>(null) }
+    var searchHighlightBoxes by remember(pageIndex, activeSearchQuery) { mutableStateOf<List<WordBox>>(emptyList()) }
 
     LaunchedEffect(pageIndex, cropMargins) {
         rawBitmap = engine.renderPage(pageIndex, targetWidthPx, cropMargins)
+    }
+
+    // Auto-sharpen visible page to high-DPI when zoomed > 1.5x (debounced 220ms)
+    val isZoomedDeep = zoomScale > 1.5f
+    LaunchedEffect(pageIndex, cropMargins, isZoomedDeep) {
+        if (isZoomedDeep) {
+            delay(220L)
+            val hiResWidth = (targetWidthPx * 2).coerceIn(1900, 2500)
+            engine.renderPage(pageIndex, hiResWidth, cropMargins)?.let { rawBitmap = it }
+        }
+    }
+
+    // Load exact yellow search highlight boxes for this page when a search is active
+    LaunchedEffect(pageIndex, activeSearchQuery) {
+        searchHighlightBoxes = if (activeSearchQuery.length >= 2) {
+            textSearchEngine.findQueryBoxesOnPage(bookUri, pageIndex, activeSearchQuery)
+        } else {
+            emptyList()
+        }
     }
 
     val displayBitmap = remember(rawBitmap, columnSnap) {
@@ -1251,11 +1749,19 @@ private fun PdfPageView(
         }
     }
 
+    val currentZoom by rememberUpdatedState(zoomScale)
+    val currentPan by rememberUpdatedState(panOffset)
+    val currentNotes by rememberUpdatedState(pageNotes)
+    val currentSPenAutoDraw by rememberUpdatedState(sPenAutoDraw)
+    val currentIsSelecting by rememberUpdatedState(isSelectingText)
+    val currentCropMargins by rememberUpdatedState(cropMargins)
+    val currentColumnSnap by rememberUpdatedState(columnSnap)
+
     var currentStroke by remember { mutableStateOf<List<Pair<Float, Float>>>(emptyList()) }
     var dragStart by remember { mutableStateOf<Offset?>(null) }
     var dragEnd by remember { mutableStateOf<Offset?>(null) }
 
-    Card(shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
+    Card(shape = RoundedCornerShape(6.dp), modifier = Modifier.fillMaxWidth()) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1276,7 +1782,6 @@ private fun PdfPageView(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                // Typed Text Box overlays rendered crisply
                 pageTextBoxes.forEach { tb ->
                     BoxWithConstraints(modifier = Modifier.matchParentSize()) {
                         Surface(
@@ -1357,70 +1862,117 @@ private fun PdfPageView(
                             }
 
                             EditorTool.NONE -> mod
-                                .pointerInput(pageIndex, pageNotes, zoomScale) {
-                                    detectTapGestures(
-                                        onTap = { pos ->
-                                            val hitNote = if (size.width > 0 && size.height > 0) {
-                                                pageNotes.firstOrNull { n ->
-                                                    val dx = (n.xFrac * size.width) - pos.x
-                                                    val dy = (n.yFrac * size.height) - pos.y
-                                                    dx * dx + dy * dy <= 42f * 42f
-                                                }
-                                            } else null
-                                            if (hitNote != null) onTapExistingNote(hitNote)
-                                            else onTapToggleFullScreen()
-                                        },
-                                        onDoubleTap = {
-                                            if (zoomScale > 1.05f) onZoomChange(1f, Offset.Zero)
-                                            else onZoomChange(2.2f, Offset.Zero)
-                                        },
-                                        onLongPress = { onLongPressSelectText() }
-                                    )
-                                }
-                                .pointerInput(pageIndex, zoomScale, panOffset) {
+                                // Stable pointerInput (NOT keyed on zoomScale/panOffset!) so pinch NEVER restarts mid-gesture
+                                .pointerInput(pageIndex, activeTool) {
                                     awaitEachGesture {
-                                        awaitFirstDown(requireUnconsumed = false)
-                                        var currentScale = zoomScale
-                                        var currentPan = panOffset
+                                        val down = awaitFirstDown(requireUnconsumed = false)
+
+                                        // S Pen Auto-Draw: stylus writes immediately without blocking finger scroll/pinch
+                                        if (down.type == PointerType.Stylus && currentSPenAutoDraw && size.width > 0 && size.height > 0) {
+                                            down.consume()
+                                            currentStroke = listOf(down.position.x / size.width to down.position.y / size.height)
+                                            do {
+                                                val ev = awaitPointerEvent()
+                                                val stylusChange = ev.changes.firstOrNull { it.id == down.id }
+                                                if (stylusChange != null && stylusChange.pressed) {
+                                                    stylusChange.consume()
+                                                    currentStroke = currentStroke + (stylusChange.position.x / size.width to stylusChange.position.y / size.height)
+                                                }
+                                            } while (ev.changes.any { it.pressed })
+                                            if (currentStroke.size > 1) {
+                                                onAddStroke(InkStroke(pageIndex = pageIndex, pointsFrac = currentStroke))
+                                            }
+                                            currentStroke = emptyList()
+                                            return@awaitEachGesture
+                                        }
+
+                                        var scale = currentZoom
+                                        var pan = currentPan
                                         do {
                                             val event = awaitPointerEvent()
                                             val pressedCount = event.changes.count { it.pressed }
                                             if (pressedCount >= 2) {
                                                 val zoomFactor = event.calculateZoom()
                                                 val panDelta = event.calculatePan()
-                                                val newScale = (currentScale * zoomFactor).coerceIn(1f, 4f)
-                                                val maxX = size.width * (newScale - 1f) / 2f
-                                                val maxY = size.height * (newScale - 1f) / 2f
-                                                val newPan = if (newScale <= 1.02f) Offset.Zero else Offset(
-                                                    (currentPan.x + panDelta.x).coerceIn(-maxX, maxX),
-                                                    (currentPan.y + panDelta.y).coerceIn(-maxY, maxY)
-                                                )
-                                                currentScale = newScale
-                                                currentPan = newPan
-                                                onZoomChange(newScale, newPan)
-                                                event.changes.forEach { it.consume() }
+                                                if (abs(zoomFactor - 1f) > 0.002f || panDelta != Offset.Zero) {
+                                                    val newScale = (scale * zoomFactor).coerceIn(1f, 5f)
+                                                    val maxX = size.width * (newScale - 1f) / 2f
+                                                    val maxY = size.height * (newScale - 1f) / 2f
+                                                    val newPan = if (newScale <= 1.02f) Offset.Zero else Offset(
+                                                        (pan.x + panDelta.x).coerceIn(-maxX, maxX),
+                                                        (pan.y + panDelta.y).coerceIn(-maxY, maxY)
+                                                    )
+                                                    scale = newScale
+                                                    pan = newPan
+                                                    onZoomChange(newScale, newPan)
+                                                    event.changes.forEach { it.consume() }
+                                                }
+                                            } else if (pressedCount == 1 && scale > 1.05f) {
+                                                val panDelta = event.calculatePan()
+                                                if (panDelta != Offset.Zero) {
+                                                    val maxX = size.width * (scale - 1f) / 2f
+                                                    val maxY = size.height * (scale - 1f) / 2f
+                                                    val newPan = Offset(
+                                                        (pan.x + panDelta.x).coerceIn(-maxX, maxX),
+                                                        (pan.y + panDelta.y).coerceIn(-maxY, maxY)
+                                                    )
+                                                    pan = newPan
+                                                    onZoomChange(scale, newPan)
+                                                    event.changes.forEach { it.consume() }
+                                                }
                                             }
                                         } while (event.changes.any { it.pressed })
                                     }
                                 }
-                                .let { m ->
-                                    if (zoomScale > 1.05f) {
-                                        m.pointerInput(pageIndex, zoomScale, panOffset) {
-                                            detectDragGestures { change, dragAmount ->
-                                                change.consume()
-                                                val maxX = size.width * (zoomScale - 1f) / 2f
-                                                val maxY = size.height * (zoomScale - 1f) / 2f
-                                                val nx = (panOffset.x + dragAmount.x).coerceIn(-maxX, maxX)
-                                                val ny = (panOffset.y + dragAmount.y).coerceIn(-maxY, maxY)
-                                                onZoomChange(zoomScale, Offset(nx, ny))
+                                .pointerInput(pageIndex, activeTool) {
+                                    detectTapGestures(
+                                        onTap = { pos ->
+                                            if (size.width > 0 && size.height > 0) {
+                                                if (currentIsSelecting) {
+                                                    val vis = visibleWindowForPage(engine.getCropBounds(pageIndex, currentCropMargins), currentColumnSnap)
+                                                    val fullX = vis.leftFrac + (pos.x / size.width) * vis.widthFrac
+                                                    val fullY = vis.topFrac + (pos.y / size.height) * vis.heightFrac
+                                                    onTapWhileSelecting(fullX, fullY)
+                                                    return@detectTapGestures
+                                                }
+                                                val hitNote = currentNotes.firstOrNull { n ->
+                                                    val dx = (n.xFrac * size.width) - pos.x
+                                                    val dy = (n.yFrac * size.height) - pos.y
+                                                    dx * dx + dy * dy <= 42f * 42f
+                                                }
+                                                if (hitNote != null) onTapExistingNote(hitNote)
+                                                else onTapToggleFullScreen()
+                                            }
+                                        },
+                                        onDoubleTap = { pos ->
+                                            if (currentZoom > 1.05f) {
+                                                onZoomChange(1f, Offset.Zero)
+                                            } else {
+                                                val targetScale = 2.2f
+                                                val maxX = size.width * (targetScale - 1f) / 2f
+                                                val maxY = size.height * (targetScale - 1f) / 2f
+                                                val focusX = ((size.width / 2f - pos.x) * targetScale).coerceIn(-maxX, maxX)
+                                                val focusY = ((size.height / 2f - pos.y) * targetScale).coerceIn(-maxY, maxY)
+                                                onZoomChange(targetScale, Offset(focusX, focusY))
+                                            }
+                                        },
+                                        onLongPress = { pos ->
+                                            if (size.width > 0 && size.height > 0) {
+                                                val vis = visibleWindowForPage(engine.getCropBounds(pageIndex, currentCropMargins), currentColumnSnap)
+                                                val fullX = vis.leftFrac + (pos.x / size.width) * vis.widthFrac
+                                                val fullY = vis.topFrac + (pos.y / size.height) * vis.heightFrac
+                                                onLongPressWordAt(fullX, fullY)
                                             }
                                         }
-                                    } else m
+                                    )
                                 }
                         }
                     }
 
                 Canvas(modifier = overlayModifier) {
+                    val vis = visibleWindowForPage(engine.getCropBounds(pageIndex, cropMargins), columnSnap)
+
+                    // 1. Saved Highlights & Underlines
                     pageHighlights.forEach { h ->
                         val top = if (h.isUnderline) h.bottomFrac * size.height - 5f else h.topFrac * size.height
                         val height = if (h.isUnderline) 5f else (h.bottomFrac - h.topFrac) * size.height
@@ -1430,6 +1982,47 @@ private fun PdfPageView(
                             size = Size((h.rightFrac - h.leftFrac) * size.width, height)
                         )
                     }
+
+                    // 2. Live Yellow On-Page Search Highlights
+                    searchHighlightBoxes.forEach { wb ->
+                        val l = ((wb.leftFrac - vis.leftFrac) / vis.widthFrac) * size.width
+                        val t = ((wb.topFrac - vis.topFrac) / vis.heightFrac) * size.height
+                        val r = ((wb.rightFrac - vis.leftFrac) / vis.widthFrac) * size.width
+                        val b = ((wb.bottomFrac - vis.topFrac) / vis.heightFrac) * size.height
+                        if (r > 0f && l < size.width && b > 0f && t < size.height) {
+                            drawRoundRect(
+                                color = Color(0x77FFEB3B),
+                                topLeft = Offset(l - 2f, t - 2f),
+                                size = Size((r - l + 4f).coerceAtLeast(6f), (b - t + 4f).coerceAtLeast(6f)),
+                                cornerRadius = CornerRadius(4f, 4f)
+                            )
+                            drawRoundRect(
+                                color = Color(0xFFFF8F00),
+                                topLeft = Offset(l - 2f, t - 2f),
+                                size = Size((r - l + 4f).coerceAtLeast(6f), (b - t + 4f).coerceAtLeast(6f)),
+                                cornerRadius = CornerRadius(4f, 4f),
+                                style = Stroke(width = 2f)
+                            )
+                        }
+                    }
+
+                    // 3. Direct On-Page Blue Text Selection Boxes
+                    selectedWordBoxes.forEach { wb ->
+                        val l = ((wb.leftFrac - vis.leftFrac) / vis.widthFrac) * size.width
+                        val t = ((wb.topFrac - vis.topFrac) / vis.heightFrac) * size.height
+                        val r = ((wb.rightFrac - vis.leftFrac) / vis.widthFrac) * size.width
+                        val b = ((wb.bottomFrac - vis.topFrac) / vis.heightFrac) * size.height
+                        if (r > 0f && l < size.width && b > 0f && t < size.height) {
+                            drawRoundRect(
+                                color = Color(0x552196F3),
+                                topLeft = Offset(l - 2f, t - 2f),
+                                size = Size((r - l + 4f).coerceAtLeast(6f), (b - t + 4f).coerceAtLeast(6f)),
+                                cornerRadius = CornerRadius(3f, 3f)
+                            )
+                        }
+                    }
+
+                    // 4. Active Drag Preview
                     val s = dragStart
                     val e = dragEnd
                     if (s != null && e != null) {
@@ -1437,9 +2030,11 @@ private fun PdfPageView(
                         drawRect(
                             color = previewColor,
                             topLeft = Offset(minOf(s.x, e.x), minOf(s.y, e.y)),
-                            size = Size(kotlin.math.abs(e.x - s.x), kotlin.math.abs(e.y - s.y))
+                            size = Size(abs(e.x - s.x), abs(e.y - s.y))
                         )
                     }
+
+                    // 5. Ink Strokes (including live S Pen stroke)
                     (pageStrokes.map { it.pointsFrac } + listOfNotNull(currentStroke.takeIf { it.size > 1 })).forEach { pts ->
                         val path = Path().apply {
                             moveTo(pts.first().first * size.width, pts.first().second * size.height)
@@ -1447,9 +2042,13 @@ private fun PdfPageView(
                         }
                         drawPath(path, color = Color(0xFFD93829), style = Stroke(width = 5f))
                     }
+
+                    // 6. Sticky Notes
                     pageNotes.forEach { n ->
                         drawCircle(color = Color(0xFFFFB300), radius = 18f, center = Offset(n.xFrac * size.width, n.yFrac * size.height))
                     }
+
+                    // 7. Signatures
                     pageSignatures.forEach { sig ->
                         val sw = size.width * 0.24f
                         val sh = size.height * 0.08f

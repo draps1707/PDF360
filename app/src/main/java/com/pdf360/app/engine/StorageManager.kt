@@ -52,7 +52,7 @@ object StorageManager {
         runCatching {
             File(context.cacheDir, SCRATCH_ROOT_NAME).deleteRecursively()
             context.cacheDir.listFiles()?.forEach { f ->
-                if (f.name.startsWith("PDFBox") || f.name.endsWith(".tmp")) {
+                if (f.name.startsWith("PDFBox") || f.name.endsWith(".tmp") || f.name.startsWith("pdf360_reader_session_")) {
                     f.deleteRecursively()
                 }
             }

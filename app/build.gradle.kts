@@ -13,8 +13,8 @@ android {
         minSdk = 26
         targetSdk = 35
         // Increment versionCode by +1 for every future update so Android installs on top cleanly
-        versionCode = 8
-        versionName = "6.2.0"
+        versionCode = 9
+        versionName = "7.0.0"
 
         vectorDrawables {
             useSupportLibrary = true
